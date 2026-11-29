@@ -6,7 +6,14 @@ import {
     pullFromServer
 } from './shared/sync.js';
 
+const PERSONAL_TESTS_KEY = 'personalCompletedTests';
+const DEFAULT_MOODLE_ORIGIN = 'https://dist.nupp.edu.ua';
+
 let isConnected = false;
+let currentView = 'dashboard';
+let currentFilter = 'all';
+let searchQuery = '';
+const expandedCourses = new Set();
 
 function formatTime(ts) {
     if (!ts) return 'ще не було';
@@ -17,6 +24,19 @@ function formatTime(ts) {
     });
 }
 
+function formatScore(num) {
+    if (num === null || num === undefined || Number.isNaN(num)) return '';
+    return Number.isInteger(num) ? String(num) : num.toFixed(2).replace(/\.?0+$/, '');
+}
+
+function cleanDisplayTitle(str) {
+    return String(str || '')
+        .replace(/\s+\)/g, ')')
+        .replace(/\(\s+/g, '(')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
 function getHostLabel(url) {
     try {
         return new URL(url).host;
@@ -25,11 +45,248 @@ function getHostLabel(url) {
     }
 }
 
+function escapeHtml(str) {
+    return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+}
+
 function switchView(viewName) {
-    const showSettings = !isConnected || viewName === 'settings';
-    $('#dashboardView').toggleClass('active', !showSettings);
-    $('#settingsView').toggleClass('active', showSettings);
-    $('#settingsToggleBtn').toggleClass('active', showSettings && isConnected);
+    if (!isConnected) {
+        viewName = 'settings';
+    }
+    currentView = viewName;
+
+    $('#dashboardView').toggleClass('active', viewName === 'dashboard');
+    $('#coursesView').toggleClass('active', viewName === 'courses');
+    $('#settingsView').toggleClass('active', viewName === 'settings');
+    $('#settingsToggleBtn').toggleClass('active', viewName === 'settings' && isConnected);
+
+    const showBack = isConnected && (viewName === 'courses' || viewName === 'settings');
+    $('#headerLeftMain').toggle(!showBack);
+    $('#headerLeftBack').toggle(showBack);
+
+    if (viewName === 'courses') {
+        $('#backViewTitle').text('Курси та тести');
+        renderCoursesList();
+    } else if (viewName === 'settings') {
+        $('#backViewTitle').text('Налаштування');
+    }
+}
+
+async function renderCoursesList() {
+    const storage = await chrome.storage.local.get([
+        'testsStats',
+        'coursesMap',
+        PERSONAL_TESTS_KEY
+    ]);
+
+    const testsStats = storage.testsStats || {};
+    const coursesMap = storage.coursesMap || {};
+    const personalTests = storage[PERSONAL_TESTS_KEY] || {};
+
+    const allTestIds = Object.keys(testsStats);
+    let totalCount = 0;
+    let completedCount = 0;
+    let uncompletedCount = 0;
+
+    const groupsMap = new Map();
+
+    for (const testId of allTestIds) {
+        const meta = testsStats[testId] || {};
+        const personal = personalTests[testId] || null;
+        const isCompleted = Boolean(personal);
+
+        totalCount++;
+        if (isCompleted) completedCount++;
+        else uncompletedCount++;
+
+        const courseId = meta.courseId ? String(meta.courseId) : '__unassigned__';
+        const rawCourseName = meta.courseName
+            || (meta.courseId && coursesMap[meta.courseId]?.name)
+            || (courseId === '__unassigned__' ? 'Інші тести' : `Курс #${courseId}`);
+
+        const courseName = cleanDisplayTitle(rawCourseName);
+        const testName = cleanDisplayTitle(meta.name || `Тест #${testId}`);
+
+        if (!groupsMap.has(courseId)) {
+            groupsMap.set(courseId, {
+                courseId,
+                courseName,
+                tests: [],
+                totalInCourse: 0,
+                completedInCourse: 0
+            });
+        }
+
+        const group = groupsMap.get(courseId);
+        group.totalInCourse++;
+        if (isCompleted) group.completedInCourse++;
+
+        if (currentFilter === 'completed' && !isCompleted) continue;
+        if (currentFilter === 'uncompleted' && isCompleted) continue;
+
+        if (searchQuery) {
+            const q = searchQuery.toLowerCase();
+            const matchCourse = courseName.toLowerCase().includes(q);
+            const matchTest = testName.toLowerCase().includes(q);
+            if (!matchCourse && !matchTest) continue;
+        }
+
+        group.tests.push({
+            testId,
+            testName,
+            total: Number(meta.total) || 0,
+            solved: Number(meta.solved) || 0,
+            personal,
+            isCompleted
+        });
+    }
+
+    $('#countAll').text(totalCount);
+    $('#countUncompleted').text(uncompletedCount);
+    $('#countCompleted').text(completedCount);
+
+    const $container = $('#coursesList').empty();
+
+    if (totalCount === 0) {
+        $container.html(`
+            <div class="empty-state">
+                <div class="empty-title">Тестів у базі ще немає</div>
+                <div class="empty-desc">Відкрийте сторінку будь-якого курсу в Moodle — список предметів і тестів підтягнеться автоматично.</div>
+            </div>
+        `);
+        return;
+    }
+
+    const visibleGroups = Array.from(groupsMap.values())
+        .filter((g) => g.tests.length > 0)
+        .sort((a, b) => {
+            if (a.courseId === '__unassigned__') return 1;
+            if (b.courseId === '__unassigned__') return -1;
+
+            const aDone = a.completedInCourse >= a.totalInCourse;
+            const bDone = b.completedInCourse >= b.totalInCourse;
+            if (aDone !== bDone) return aDone ? 1 : -1;
+
+            return a.courseName.localeCompare(b.courseName, 'uk');
+        });
+
+    if (!visibleGroups.length) {
+        $container.html(`
+            <div class="empty-state">
+                <div class="empty-title">Нічого не знайдено</div>
+                <div class="empty-desc">Спробуйте змінити вкладку або очистити пошук.</div>
+            </div>
+        `);
+        return;
+    }
+
+    for (const group of visibleGroups) {
+        group.tests.sort((a, b) => a.testName.localeCompare(b.testName, 'uk', { numeric: true }));
+
+        const isExpanded = Boolean(searchQuery) || expandedCourses.has(group.courseId);
+        const allCourseDone = group.totalInCourse > 0 && group.completedInCourse === group.totalInCourse;
+        const progressPct = group.totalInCourse > 0
+            ? Math.round((group.completedInCourse / group.totalInCourse) * 100)
+            : 0;
+
+        const $card = $('<section>')
+            .addClass(`card course-card ${isExpanded ? 'is-expanded' : ''}`);
+
+        const progressLabel = allCourseDone
+            ? `Усі ${group.totalInCourse} пройдено`
+            : `${group.completedInCourse} з ${group.totalInCourse} пройдено`;
+
+        const $header = $(`
+            <div class="course-header" role="button" tabindex="0">
+                <div class="course-header-main">
+                    <div class="course-title-row">
+                        <span class="course-title">${escapeHtml(group.courseName)}</span>
+                        <span class="course-chevron" aria-hidden="true">
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                                <polyline points="6 9 12 15 18 9"></polyline>
+                            </svg>
+                        </span>
+                    </div>
+                    <div class="course-progress-row">
+                        <div class="progress-track">
+                            <div class="progress-fill ${allCourseDone ? 'is-done' : ''}" style="width: ${progressPct}%;"></div>
+                        </div>
+                        <span class="course-progress-text ${allCourseDone ? 'is-done' : ''}">${progressLabel}</span>
+                    </div>
+                </div>
+            </div>
+        `);
+
+        $header.on('click', () => {
+            if (expandedCourses.has(group.courseId)) {
+                expandedCourses.delete(group.courseId);
+            } else {
+                expandedCourses.add(group.courseId);
+            }
+            $card.toggleClass('is-expanded');
+        });
+
+        const $list = $('<div class="course-tests-list"></div>');
+
+        group.tests.forEach((t) => {
+            let rightBadgeHtml = '';
+            if (t.isCompleted) {
+                const p = t.personal;
+                const hasScore = p.earned !== null && p.max !== null && p.max > 0;
+                if (hasScore) {
+                    const pct = Math.round((p.earned / p.max) * 100);
+                    const scoreClass = pct >= 60 ? 'is-passed' : 'is-low';
+                    rightBadgeHtml = `<span class="test-result-pill ${scoreClass}" title="Ваш результат: ${pct}%">${formatScore(p.earned)} / ${formatScore(p.max)}</span>`;
+                } else {
+                    rightBadgeHtml = `<span class="test-result-pill is-passed">Пройдено</span>`;
+                }
+            } else {
+                rightBadgeHtml = `<span class="test-open-link">Відкрити ›</span>`;
+            }
+
+            const dbSubtext = t.total > 0
+                ? `Підказки в базі: ${t.solved} з ${t.total}`
+                : 'Ще немає в базі';
+
+            const $row = $(`
+                <div class="test-row ${t.isCompleted ? 'is-completed' : 'is-uncompleted'}" role="button" tabindex="0" title="Перейти до тесту в Moodle">
+                    <span class="test-status-icon ${t.isCompleted ? 'is-done' : ''}" aria-hidden="true">
+                        ${t.isCompleted ? '✓' : ''}
+                    </span>
+                    <div class="test-row-body">
+                        <div class="test-row-title">${escapeHtml(t.testName)}</div>
+                        <div class="test-row-sub">${dbSubtext}</div>
+                    </div>
+                    <div class="test-row-right">
+                        ${rightBadgeHtml}
+                    </div>
+                </div>
+            `);
+
+            $row.on('click', () => openTestInMoodle(t.testId));
+            $list.append($row);
+        });
+
+        $card.append($header, $list);
+        $container.append($card);
+    }
+}
+
+async function openTestInMoodle(testId) {
+    const { moodleOrigin = DEFAULT_MOODLE_ORIGIN } = await chrome.storage.local.get('moodleOrigin');
+    const targetUrl = `${moodleOrigin}/mod/quiz/view.php?id=${encodeURIComponent(testId)}`;
+
+    const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (activeTab?.id && activeTab.url && activeTab.url.startsWith(moodleOrigin)) {
+        await chrome.tabs.update(activeTab.id, { url: targetUrl });
+    } else {
+        await chrome.tabs.create({ url: targetUrl });
+    }
+    window.close();
 }
 
 async function refreshUI(preserveView = false) {
@@ -68,7 +325,11 @@ async function refreshUI(preserveView = false) {
             `Сервер: <b>${host}</b><br>Остання синхронізація: <b>${formatTime(config.lastSync)}</b>`
         );
 
-        if (!preserveView) switchView('dashboard');
+        if (!preserveView) {
+            switchView('dashboard');
+        } else if (currentView === 'courses') {
+            renderCoursesList();
+        }
     } else {
         $pill.removeClass('online').removeAttr('title');
         $connText.text('Офлайн');
@@ -82,10 +343,45 @@ async function refreshUI(preserveView = false) {
 $(async function () {
     await refreshUI();
 
+    $('#openCoursesCard').on('click', function () {
+        if (!isConnected) return;
+        switchView('courses');
+    });
+
+    $('#openCoursesCard').on('keydown', function (e) {
+        if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            if (isConnected) switchView('courses');
+        }
+    });
+
+    $('#backToDashBtn').on('click', function () {
+        switchView('dashboard');
+    });
+
     $('#settingsToggleBtn').on('click', function () {
         if (!isConnected) return;
-        const isCurrentlySettings = $('#settingsView').hasClass('active');
-        switchView(isCurrentlySettings ? 'dashboard' : 'settings');
+        switchView(currentView === 'settings' ? 'dashboard' : 'settings');
+    });
+
+    $('#courseSearchInput').on('input', function () {
+        searchQuery = $(this).val().trim();
+        $('#clearSearchBtn').toggle(searchQuery.length > 0);
+        renderCoursesList();
+    });
+
+    $('#clearSearchBtn').on('click', function () {
+        searchQuery = '';
+        $('#courseSearchInput').val('').trigger('focus');
+        $(this).hide();
+        renderCoursesList();
+    });
+
+    $('.seg-btn').on('click', function () {
+        $('.seg-btn').removeClass('active');
+        $(this).addClass('active');
+        currentFilter = $(this).data('filter') || 'all';
+        renderCoursesList();
     });
 
     $('#optHintsEnabled').on('change', async function () {
@@ -161,7 +457,7 @@ $(async function () {
 
     $('#disconnectBtn').on('click', async function () {
         await clearSyncConfig();
-        await chrome.storage.local.remove(['quizDatabase', 'testsStats']);
+        await chrome.storage.local.remove(['quizDatabase', 'testsStats', 'coursesMap']);
         $('#serverUrl').val('');
         $('#apiToken').val('');
         $('#settingsStatus').hide();

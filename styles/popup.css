@@ -2,6 +2,7 @@
   --bg-canvas: #f2f3f7;
   --bg-card: #ffffff;
   --bg-input: #f5f6fa;
+  --bg-segment: #e4e6ed;
   --divider: rgba(0, 0, 0, 0.06);
   --border-card: rgba(0, 0, 0, 0.05);
 
@@ -16,6 +17,9 @@
   --oneui-green: #00a86b;
   --oneui-green-hover: #008f5b;
   --oneui-green-soft: rgba(0, 168, 107, 0.14);
+
+  --oneui-amber: #d97706;
+  --oneui-amber-soft: rgba(245, 158, 11, 0.15);
 
   --oneui-red: #e53935;
   --oneui-red-hover: #c62828;
@@ -34,6 +38,7 @@
     --bg-canvas: #010101;
     --bg-card: #17171a;
     --bg-input: #222226;
+    --bg-segment: #232329;
     --divider: rgba(255, 255, 255, 0.07);
     --border-card: rgba(255, 255, 255, 0.08);
 
@@ -48,6 +53,9 @@
     --oneui-green: #1ec987;
     --oneui-green-hover: #38d699;
     --oneui-green-soft: rgba(30, 201, 135, 0.16);
+
+    --oneui-amber: #fbbf24;
+    --oneui-amber-soft: rgba(251, 191, 36, 0.16);
 
     --oneui-red: #ff5c58;
     --oneui-red-hover: #ff7875;
@@ -68,24 +76,55 @@
 
 html,
 body {
-  width: 340px;
+  width: 350px;
+  max-height: 580px;
   background: var(--bg-canvas);
   color: var(--text-primary);
   font-family: "One UI Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   font-size: 12.5px;
-  overflow-x: hidden;
+  overflow: hidden;
 }
 
 body {
+  display: flex;
+  flex-direction: column;
   padding: 10px;
 }
 
 .app-header {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   padding: 2px 2px 9px;
+}
+
+.header-slot {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.back-pill-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 12px 0 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-card);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 700;
+  box-shadow: var(--shadow-card);
+  cursor: pointer;
+}
+
+.back-pill-btn:hover:not(:disabled) {
+  background: var(--bg-input);
 }
 
 .conn-pill {
@@ -98,7 +137,7 @@ body {
   color: var(--oneui-red);
   font-size: 11.5px;
   font-weight: 600;
-  max-width: 250px;
+  max-width: 260px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -170,6 +209,9 @@ body {
   }
 }
 
+/* =========================================================
+   Головний екран
+   ========================================================= */
 .stats-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -183,6 +225,20 @@ body {
   border-radius: 18px;
   padding: 10px 12px;
   box-shadow: var(--shadow-card);
+  transition: transform 0.14s ease, background-color 0.18s ease, border-color 0.18s ease;
+}
+
+.stat-card.is-clickable {
+  cursor: pointer;
+  user-select: none;
+}
+
+.stat-card.is-clickable:hover {
+  border-color: var(--oneui-green);
+}
+
+.stat-card.is-clickable:active {
+  transform: scale(0.97);
 }
 
 .stat-top {
@@ -196,6 +252,7 @@ body {
   width: 6px;
   height: 6px;
   border-radius: 50%;
+  flex-shrink: 0;
 }
 
 .stat-dot.blue {
@@ -212,8 +269,16 @@ body {
   color: var(--text-secondary);
 }
 
+.stat-chevron {
+  margin-left: auto;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--oneui-green);
+}
+
 .stat-value {
-  font-size: 20px;
+  font-size: 21px;
   font-weight: 700;
   letter-spacing: -0.4px;
   font-variant-numeric: tabular-nums;
@@ -221,6 +286,352 @@ body {
   line-height: 1.1;
 }
 
+.stat-hint {
+  margin-top: 4px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.stat-hint.is-link {
+  color: var(--oneui-green);
+  font-weight: 600;
+}
+
+/* =========================================================
+   Екран курсів та тестів (з фіксованим скролом)
+   ========================================================= */
+#coursesView.active {
+  display: flex;
+  flex-direction: column;
+  max-height: 515px;
+  min-height: 0;
+}
+
+.courses-toolbar {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.search-box {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.search-icon {
+  position: absolute;
+  left: 11px;
+  color: var(--text-muted);
+  pointer-events: none;
+}
+
+.search-input {
+  width: 100%;
+  height: 34px;
+  padding: 0 30px 0 32px;
+  border: 1px solid var(--border-card);
+  border-radius: var(--radius-pill);
+  font-size: 12px;
+  font-family: inherit;
+  color: var(--text-primary);
+  background: var(--bg-card);
+  outline: none;
+  box-shadow: var(--shadow-card);
+}
+
+.search-input:focus {
+  border-color: var(--oneui-blue);
+  box-shadow: 0 0 0 3px var(--oneui-blue-soft);
+}
+
+.search-clear-btn {
+  position: absolute;
+  right: 6px;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 50%;
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font-size: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.search-clear-btn:hover:not(:disabled) {
+  background: var(--divider);
+  color: var(--text-primary);
+}
+
+.segmented-bar {
+  display: flex;
+  gap: 3px;
+  padding: 3px;
+  background: var(--bg-segment);
+  border-radius: var(--radius-pill);
+}
+
+.seg-btn {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 27px;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.seg-btn:hover:not(:disabled) {
+  background: transparent;
+  color: var(--text-primary);
+}
+
+.seg-btn.active {
+  background: var(--bg-card);
+  color: var(--text-primary);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.12);
+}
+
+.seg-count {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.seg-btn.active .seg-count {
+  color: var(--oneui-blue);
+}
+
+.courses-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: 420px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-right: 2px;
+}
+
+.course-card {
+  flex-shrink: 0;
+  padding: 0 !important;
+  overflow: hidden;
+}
+
+.course-header {
+  padding: 11px 12px;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 0.15s ease;
+}
+
+.course-header:hover {
+  background: var(--bg-input);
+}
+
+.course-title-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.course-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  line-height: 1.3;
+  word-break: break-word;
+}
+
+.course-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  transition: transform 0.2s ease;
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.course-card.is-expanded .course-chevron {
+  transform: rotate(180deg);
+  color: var(--text-primary);
+}
+
+.course-progress-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 7px;
+}
+
+.progress-track {
+  flex: 1;
+  height: 5px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-input);
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--oneui-blue);
+  transition: width 0.25s ease;
+}
+
+.progress-fill.is-done {
+  background: var(--oneui-green);
+}
+
+.course-progress-text {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.course-progress-text.is-done {
+  color: var(--oneui-green);
+}
+
+.course-tests-list {
+  display: none;
+  border-top: 1px solid var(--divider);
+}
+
+.course-card.is-expanded .course-tests-list {
+  display: block;
+}
+
+.test-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 12px;
+  cursor: pointer;
+  border-bottom: 1px solid var(--divider);
+  transition: background-color 0.14s ease;
+}
+
+.test-row:last-child {
+  border-bottom: none;
+}
+
+.test-row:hover {
+  background: var(--bg-input);
+}
+
+.test-status-icon {
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 1.5px solid var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10.5px;
+  font-weight: 800;
+  color: transparent;
+}
+
+.test-status-icon.is-done {
+  border-color: var(--oneui-green);
+  background: var(--oneui-green-soft);
+  color: var(--oneui-green);
+}
+
+.test-row-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.test-row-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.3;
+  word-break: break-word;
+}
+
+.test-row-sub {
+  margin-top: 2px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.test-row-right {
+  flex-shrink: 0;
+}
+
+.test-result-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.test-result-pill.is-passed {
+  background: var(--oneui-green-soft);
+  color: var(--oneui-green);
+}
+
+.test-result-pill.is-low {
+  background: var(--oneui-amber-soft);
+  color: var(--oneui-amber);
+}
+
+.test-open-link {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--oneui-blue);
+  white-space: nowrap;
+}
+
+.empty-state {
+  background: var(--bg-card);
+  border: 1px solid var(--border-card);
+  border-radius: var(--radius-card);
+  padding: 20px 14px;
+  text-align: center;
+}
+
+.empty-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+  margin-bottom: 4px;
+}
+
+.empty-desc {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+/* =========================================================
+   Загальні картки та налаштування
+   ========================================================= */
 .card {
   background: var(--bg-card);
   border: 1px solid var(--border-card);
@@ -323,8 +734,8 @@ body {
   gap: 6px;
 }
 
-input[type="text"],
-input[type="password"] {
+.field input[type="text"],
+.field input[type="password"] {
   width: 100%;
   height: 35px;
   padding: 0 11px;
@@ -342,7 +753,7 @@ input::placeholder {
   color: var(--text-muted);
 }
 
-input:focus {
+.field input:focus {
   border-color: var(--oneui-blue);
   box-shadow: 0 0 0 3px var(--oneui-blue-soft);
 }
@@ -443,8 +854,8 @@ button.red:hover:not(:disabled) {
 }
 
 ::-webkit-scrollbar {
-  width: 4px;
-  height: 4px;
+  width: 5px;
+  height: 5px;
 }
 
 ::-webkit-scrollbar-track {
@@ -452,6 +863,6 @@ button.red:hover:not(:disabled) {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(128, 128, 128, 0.3);
+  background: rgba(128, 128, 128, 0.35);
   border-radius: var(--radius-pill);
 }
