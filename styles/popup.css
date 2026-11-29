@@ -393,7 +393,7 @@ body {
 }
 
 .seg-btn:hover:not(:disabled) {
-  background: transparent;
+  background: var(--bg-card);
   color: var(--text-primary);
 }
 
