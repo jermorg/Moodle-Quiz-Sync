@@ -20,6 +20,8 @@ fs.mkdirSync(dataDir, { recursive: true });
 const db = new DatabaseSync(path.join(dataDir, 'quiz.db'));
 
 db.exec(`
+    PRAGMA journal_mode = WAL;
+
     CREATE TABLE IF NOT EXISTS questions (
         key TEXT PRIMARY KEY,
         qid TEXT,
@@ -38,34 +40,188 @@ db.exec(`
         question_key TEXT NOT NULL,
         PRIMARY KEY (test_id, question_key)
     );
+
+    CREATE TABLE IF NOT EXISTS courses (
+        course_id TEXT PRIMARY KEY,
+        name TEXT,
+        updated_at INTEGER
+    );
+
+    CREATE TABLE IF NOT EXISTS tests_meta (
+        test_id TEXT PRIMARY KEY,
+        course_id TEXT,
+        name TEXT,
+        updated_at INTEGER
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_questions_updated_at ON questions(updated_at);
+    CREATE INDEX IF NOT EXISTS idx_tests_meta_course_id ON tests_meta(course_id);
+
+    CREATE VIEW IF NOT EXISTS v_courses_overview AS
+    SELECT
+        c.course_id,
+        c.name AS course_name,
+        COUNT(DISTINCT tm.test_id) AS tests_count,
+        datetime(c.updated_at / 1000, 'unixepoch', 'localtime') AS updated_local
+    FROM courses c
+    LEFT JOIN tests_meta tm ON tm.course_id = c.course_id
+    GROUP BY c.course_id;
+
+    CREATE VIEW IF NOT EXISTS v_tests_overview AS
+    WITH all_test_ids AS (
+        SELECT DISTINCT test_id FROM test_questions
+        UNION
+        SELECT test_id FROM tests_meta
+    ),
+    q_stats AS (
+        SELECT
+            tq.test_id,
+            COUNT(tq.question_key) AS total_questions,
+            SUM(
+                CASE
+                    WHEN q.correct_answers IS NOT NULL AND q.correct_answers != '[]'
+                    THEN 1
+                    ELSE 0
+                END
+            ) AS solved_questions
+        FROM test_questions tq
+        LEFT JOIN questions q ON q.key = tq.question_key
+        GROUP BY tq.test_id
+    )
+    SELECT
+        a.test_id,
+        c.name AS course_name,
+        tm.name AS test_name,
+        COALESCE(qs.total_questions, 0) AS total_questions,
+        COALESCE(qs.solved_questions, 0) AS solved_questions,
+        datetime(tm.updated_at / 1000, 'unixepoch', 'localtime') AS updated_local
+    FROM all_test_ids a
+    LEFT JOIN q_stats qs ON qs.test_id = a.test_id
+    LEFT JOIN tests_meta tm ON tm.test_id = a.test_id
+    LEFT JOIN courses c ON c.course_id = tm.course_id;
 `);
 
-const getTestsStatsStmt = db.prepare(`
-    SELECT 
-        tq.test_id,
-        COUNT(tq.question_key) AS total,
-        SUM(
-            CASE 
-                WHEN q.correct_answers IS NOT NULL AND q.correct_answers != '[]' 
-                THEN 1 
-                ELSE 0 
-            END
-        ) AS solved
-    FROM test_questions tq
-    LEFT JOIN questions q ON q.key = tq.question_key
-    GROUP BY tq.test_id
+const getTestsFullStmt = db.prepare(`
+    WITH all_test_ids AS (
+        SELECT DISTINCT test_id FROM test_questions
+        UNION
+        SELECT test_id FROM tests_meta
+    ),
+    q_stats AS (
+        SELECT
+            tq.test_id,
+            COUNT(tq.question_key) AS total,
+            SUM(
+                CASE
+                    WHEN q.correct_answers IS NOT NULL AND q.correct_answers != '[]'
+                    THEN 1
+                    ELSE 0
+                END
+            ) AS solved
+        FROM test_questions tq
+        LEFT JOIN questions q ON q.key = tq.question_key
+        GROUP BY tq.test_id
+    )
+    SELECT
+        a.test_id,
+        COALESCE(qs.total, 0) AS total,
+        COALESCE(qs.solved, 0) AS solved,
+        tm.name AS test_name,
+        tm.course_id,
+        c.name AS course_name
+    FROM all_test_ids a
+    LEFT JOIN q_stats qs ON qs.test_id = a.test_id
+    LEFT JOIN tests_meta tm ON tm.test_id = a.test_id
+    LEFT JOIN courses c ON c.course_id = tm.course_id
 `);
+
+const getCoursesStmt = db.prepare(`
+    SELECT course_id, name, updated_at FROM courses
+`);
+
+const getCourseNameByIdStmt = db.prepare(`
+    SELECT name FROM courses WHERE course_id = ?
+`);
+
+const upsertCourseStmt = db.prepare(`
+    INSERT INTO courses (course_id, name, updated_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(course_id) DO UPDATE SET
+        name = COALESCE(NULLIF(excluded.name, ''), courses.name),
+        updated_at = excluded.updated_at
+`);
+
+const upsertTestMetaStmt = db.prepare(`
+    INSERT INTO tests_meta (test_id, course_id, name, updated_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(test_id) DO UPDATE SET
+        course_id = COALESCE(NULLIF(excluded.course_id, ''), tests_meta.course_id),
+        name = COALESCE(NULLIF(excluded.name, ''), tests_meta.name),
+        updated_at = excluded.updated_at
+`);
+
+function normalizeLabel(str) {
+    if (!str) return null;
+    const cleaned = String(str)
+        .replace(/\s+\)/g, ')')
+        .replace(/\(\s+/g, '(')
+        .replace(/\s+/g, ' ')
+        .trim();
+    return cleaned || null;
+}
+
+function saveMetadata({ courseId, courseName, tests }, now = Date.now()) {
+    const cleanCourseId = courseId ? String(courseId).trim() : null;
+    const cleanCourseName = normalizeLabel(courseName);
+
+    if (cleanCourseId) {
+        upsertCourseStmt.run(cleanCourseId, cleanCourseName, now);
+    }
+
+    if (Array.isArray(tests)) {
+        for (const t of tests) {
+            const cleanTestId = t?.testId ? String(t.testId).trim() : null;
+            if (!cleanTestId) continue;
+
+            const itemCourseId = t?.courseId ? String(t.courseId).trim() : cleanCourseId;
+            const knownCourseName = cleanCourseName
+                || (itemCourseId ? getCourseNameByIdStmt.get(itemCourseId)?.name : null);
+
+            let cleanTestName = normalizeLabel(t?.testName);
+            if (cleanTestName && knownCourseName && cleanTestName === knownCourseName) {
+                cleanTestName = null;
+            }
+
+            upsertTestMetaStmt.run(cleanTestId, itemCourseId, cleanTestName, now);
+        }
+    }
+}
 
 function buildTestsMap() {
-    const rows = getTestsStatsStmt.all();
+    const rows = getTestsFullStmt.all();
     const testsMap = {};
     for (const row of rows) {
         testsMap[row.test_id] = {
             total: Number(row.total) || 0,
-            solved: Number(row.solved) || 0
+            solved: Number(row.solved) || 0,
+            name: row.test_name || null,
+            courseId: row.course_id || null,
+            courseName: row.course_name || null
         };
     }
     return testsMap;
+}
+
+function buildCoursesMap() {
+    const rows = getCoursesStmt.all();
+    const coursesMap = {};
+    for (const row of rows) {
+        coursesMap[row.course_id] = {
+            id: row.course_id,
+            name: row.name || `Курс #${row.course_id}`
+        };
+    }
+    return coursesMap;
 }
 
 app.use(cors());
@@ -83,7 +239,14 @@ function authMiddleware(req, res, next) {
 
 app.get('/api/ping', authMiddleware, (req, res) => {
     const row = db.prepare('SELECT COUNT(*) as total FROM questions').get();
-    const testsRow = db.prepare('SELECT COUNT(DISTINCT test_id) as total FROM test_questions').get();
+    const testsRow = db.prepare(`
+        SELECT COUNT(*) as total FROM (
+            SELECT DISTINCT test_id FROM test_questions
+            UNION
+            SELECT test_id FROM tests_meta
+        )
+    `).get();
+
     res.json({
         status: 'ok',
         totalQuestions: row.total,
@@ -111,16 +274,56 @@ app.get('/api/db', authMiddleware, (req, res) => {
     res.json({
         serverTime: Date.now(),
         items: formatted,
-        tests: buildTestsMap()
+        tests: buildTestsMap(),
+        courses: buildCoursesMap()
+    });
+});
+
+// Реєстрація структури курсу та списку його тестів зі сторінки курсу
+app.post('/api/meta', authMiddleware, (req, res) => {
+    const { courseId, courseName, tests } = req.body || {};
+
+    if (!courseId && (!Array.isArray(tests) || !tests.length)) {
+        return res.status(400).json({ error: 'Missing courseId or tests array' });
+    }
+
+    db.exec('BEGIN TRANSACTION');
+    try {
+        saveMetadata({ courseId, courseName, tests }, Date.now());
+        db.exec('COMMIT');
+    } catch (err) {
+        db.exec('ROLLBACK');
+        return res.status(500).json({ error: err.message });
+    }
+
+    res.json({
+        status: 'ok',
+        tests: buildTestsMap(),
+        courses: buildCoursesMap()
     });
 });
 
 app.post('/api/sync', authMiddleware, (req, res) => {
     const incoming = Array.isArray(req.body?.items) ? req.body.items : [];
     const payloadTestId = req.body?.testId ? String(req.body.testId) : null;
+    const payloadTestName = req.body?.testName ? String(req.body.testName) : null;
+    const payloadCourseId = req.body?.courseId ? String(req.body.courseId) : null;
+    const payloadCourseName = req.body?.courseName ? String(req.body.courseName) : null;
 
     if (!incoming.length) {
-        return res.json({ status: 'ok', merged: 0, tests: buildTestsMap() });
+        if (payloadTestId || payloadCourseId) {
+            saveMetadata({
+                courseId: payloadCourseId,
+                courseName: payloadCourseName,
+                tests: payloadTestId ? [{ testId: payloadTestId, testName: payloadTestName }] : []
+            }, Date.now());
+        }
+        return res.json({
+            status: 'ok',
+            merged: 0,
+            tests: buildTestsMap(),
+            courses: buildCoursesMap()
+        });
     }
 
     const selectStmt = db.prepare('SELECT * FROM questions WHERE key = ?');
@@ -141,6 +344,12 @@ app.post('/api/sync', authMiddleware, (req, res) => {
 
     db.exec('BEGIN TRANSACTION');
     try {
+        saveMetadata({
+            courseId: payloadCourseId,
+            courseName: payloadCourseName,
+            tests: payloadTestId ? [{ testId: payloadTestId, testName: payloadTestName }] : []
+        }, now);
+
         for (const item of incoming) {
             if (!item.key) continue;
 
@@ -177,6 +386,13 @@ app.post('/api/sync', authMiddleware, (req, res) => {
             const linkTestId = item.testId ? String(item.testId) : payloadTestId;
             if (linkTestId) {
                 insertTestLinkStmt.run(linkTestId, item.key);
+                if (item.testName || item.courseId) {
+                    saveMetadata({
+                        courseId: item.courseId || payloadCourseId,
+                        courseName: item.courseName || payloadCourseName,
+                        tests: [{ testId: linkTestId, testName: item.testName || payloadTestName }]
+                    }, now);
+                }
             }
 
             mergedCount++;
@@ -192,7 +408,8 @@ app.post('/api/sync', authMiddleware, (req, res) => {
         status: 'ok',
         merged: mergedCount,
         total: totalRow.total,
-        tests: buildTestsMap()
+        tests: buildTestsMap(),
+        courses: buildCoursesMap()
     });
 });
 
