@@ -20,6 +20,8 @@ fs.mkdirSync(dataDir, { recursive: true });
 const db = new DatabaseSync(path.join(dataDir, 'quiz.db'));
 
 db.exec(`
+    PRAGMA journal_mode = WAL;
+
     CREATE TABLE IF NOT EXISTS questions (
         key TEXT PRIMARY KEY,
         qid TEXT,
@@ -51,6 +53,52 @@ db.exec(`
         name TEXT,
         updated_at INTEGER
     );
+
+    CREATE INDEX IF NOT EXISTS idx_questions_updated_at ON questions(updated_at);
+    CREATE INDEX IF NOT EXISTS idx_tests_meta_course_id ON tests_meta(course_id);
+
+    CREATE VIEW IF NOT EXISTS v_courses_overview AS
+    SELECT
+        c.course_id,
+        c.name AS course_name,
+        COUNT(DISTINCT tm.test_id) AS tests_count,
+        datetime(c.updated_at / 1000, 'unixepoch', 'localtime') AS updated_local
+    FROM courses c
+    LEFT JOIN tests_meta tm ON tm.course_id = c.course_id
+    GROUP BY c.course_id;
+
+    CREATE VIEW IF NOT EXISTS v_tests_overview AS
+    WITH all_test_ids AS (
+        SELECT DISTINCT test_id FROM test_questions
+        UNION
+        SELECT test_id FROM tests_meta
+    ),
+    q_stats AS (
+        SELECT
+            tq.test_id,
+            COUNT(tq.question_key) AS total_questions,
+            SUM(
+                CASE
+                    WHEN q.correct_answers IS NOT NULL AND q.correct_answers != '[]'
+                    THEN 1
+                    ELSE 0
+                END
+            ) AS solved_questions
+        FROM test_questions tq
+        LEFT JOIN questions q ON q.key = tq.question_key
+        GROUP BY tq.test_id
+    )
+    SELECT
+        a.test_id,
+        c.name AS course_name,
+        tm.name AS test_name,
+        COALESCE(qs.total_questions, 0) AS total_questions,
+        COALESCE(qs.solved_questions, 0) AS solved_questions,
+        datetime(tm.updated_at / 1000, 'unixepoch', 'localtime') AS updated_local
+    FROM all_test_ids a
+    LEFT JOIN q_stats qs ON qs.test_id = a.test_id
+    LEFT JOIN tests_meta tm ON tm.test_id = a.test_id
+    LEFT JOIN courses c ON c.course_id = tm.course_id;
 `);
 
 const getTestsFullStmt = db.prepare(`
@@ -91,6 +139,10 @@ const getCoursesStmt = db.prepare(`
     SELECT course_id, name, updated_at FROM courses
 `);
 
+const getCourseNameByIdStmt = db.prepare(`
+    SELECT name FROM courses WHERE course_id = ?
+`);
+
 const upsertCourseStmt = db.prepare(`
     INSERT INTO courses (course_id, name, updated_at)
     VALUES (?, ?, ?)
@@ -108,9 +160,19 @@ const upsertTestMetaStmt = db.prepare(`
         updated_at = excluded.updated_at
 `);
 
+function normalizeLabel(str) {
+    if (!str) return null;
+    const cleaned = String(str)
+        .replace(/\s+\)/g, ')')
+        .replace(/\(\s+/g, '(')
+        .replace(/\s+/g, ' ')
+        .trim();
+    return cleaned || null;
+}
+
 function saveMetadata({ courseId, courseName, tests }, now = Date.now()) {
     const cleanCourseId = courseId ? String(courseId).trim() : null;
-    const cleanCourseName = courseName ? String(courseName).trim() : null;
+    const cleanCourseName = normalizeLabel(courseName);
 
     if (cleanCourseId) {
         upsertCourseStmt.run(cleanCourseId, cleanCourseName, now);
@@ -121,8 +183,14 @@ function saveMetadata({ courseId, courseName, tests }, now = Date.now()) {
             const cleanTestId = t?.testId ? String(t.testId).trim() : null;
             if (!cleanTestId) continue;
 
-            const cleanTestName = t?.testName ? String(t.testName).trim() : null;
             const itemCourseId = t?.courseId ? String(t.courseId).trim() : cleanCourseId;
+            const knownCourseName = cleanCourseName
+                || (itemCourseId ? getCourseNameByIdStmt.get(itemCourseId)?.name : null);
+
+            let cleanTestName = normalizeLabel(t?.testName);
+            if (cleanTestName && knownCourseName && cleanTestName === knownCourseName) {
+                cleanTestName = null;
+            }
 
             upsertTestMetaStmt.run(cleanTestId, itemCourseId, cleanTestName, now);
         }
@@ -248,7 +316,7 @@ app.post('/api/sync', authMiddleware, (req, res) => {
                 courseId: payloadCourseId,
                 courseName: payloadCourseName,
                 tests: payloadTestId ? [{ testId: payloadTestId, testName: payloadTestName }] : []
-            });
+            }, Date.now());
         }
         return res.json({
             status: 'ok',
