@@ -14,7 +14,7 @@
         chrome.runtime.getURL('database/db.js')
     );
 
-    const { pullFromServer, pushToServer } = await import(
+    const { pullFromServer, pushToServer, pushMetaToServer } = await import(
         chrome.runtime.getURL('shared/sync.js')
     );
 
@@ -37,6 +37,132 @@
             hintsEnabled: Boolean(hintsEnabled),
             showPassedTests: Boolean(showPassedTests)
         };
+    }
+
+    function extractCourseContext() {
+        const path = window.location.pathname;
+        let courseId = null;
+        let courseName = '';
+
+        if (path.includes('/course/view.php')) {
+            courseId = new URLSearchParams(window.location.search).get('id');
+            courseName = clean(
+                $('#page-header .page-header-headings h1, #page-header h1').first().text()
+            );
+        }
+
+        if (!courseId) {
+            const bodyMatch = document.body.className.match(/\bcourse-(\d+)\b/);
+            if (bodyMatch && bodyMatch[1] !== '1') {
+                courseId = bodyMatch[1];
+            }
+        }
+
+        const $courseCrumb = $('.breadcrumb a[href*="/course/view.php"]').first();
+        if ($courseCrumb.length) {
+            if (!courseId) {
+                try {
+                    const crumbUrl = new URL($courseCrumb.attr('href'), window.location.origin);
+                    courseId = crumbUrl.searchParams.get('id');
+                } catch {}
+            }
+            if (!courseName) {
+                courseName = clean($courseCrumb.attr('title') || $courseCrumb.text());
+            }
+        }
+
+        if (!courseName && path.includes('/course/view.php')) {
+            courseName = clean(document.title.replace(/^Курс:\s*/i, '').split('|')[0]);
+        }
+
+        return {
+            courseId: courseId ? String(courseId) : null,
+            courseName: courseName || null
+        };
+    }
+
+    function extractCurrentQuizName(courseName = null) {
+        const path = window.location.pathname;
+
+        const $quizCrumb = $('.breadcrumb a[href*="/mod/quiz/view.php"]').first();
+        if ($quizCrumb.length) {
+            const crumbName = clean($quizCrumb.attr('title') || $quizCrumb.text());
+            if (crumbName && crumbName !== courseName) return crumbName;
+        }
+
+        if (path.includes('/mod/quiz/view.php')) {
+            const $lastCrumb = $('.breadcrumb li.breadcrumb-item').last().clone();
+            $lastCrumb.find('.accesshide').remove();
+            const lastCrumbText = clean($lastCrumb.text());
+            if (lastCrumbText && lastCrumbText !== courseName) {
+                return lastCrumbText;
+            }
+
+            const pageHeading = clean(
+                $('#page-header .page-header-headings h1, #page-header h1').first().text()
+            );
+            if (pageHeading && pageHeading !== courseName) {
+                return pageHeading;
+            }
+        }
+
+        return null;
+    }
+
+    async function syncPageMetadata() {
+        const path = window.location.pathname;
+        const { courseId, courseName } = extractCourseContext();
+
+        if (path.includes('/mod/quiz/')) {
+            const testId = extractTestId();
+            const testName = extractCurrentQuizName(courseName);
+            if (!testId || (!courseId && !testName)) return;
+
+            const payload = {
+                courseId,
+                courseName,
+                tests: [{ testId: String(testId), testName }]
+            };
+
+            const sig = JSON.stringify(payload);
+            const cacheKey = `mh_meta_quiz_${testId}`;
+            if (sessionStorage.getItem(cacheKey) === sig) return;
+
+            await pushMetaToServer(payload);
+            sessionStorage.setItem(cacheKey, sig);
+            return;
+        }
+
+        const testsMap = new Map();
+        $('ul[data-for="cmlist"] li.activity.modtype_quiz, li.activity.quiz').each((_, liEl) => {
+            const $li = $(liEl);
+            const testId = String(
+                $li.attr('data-id') ||
+                ($li.attr('id') || '').replace('module-', '') ||
+                ''
+            ).trim();
+            if (!testId) return;
+
+            const $nameClone = $li.find('.activityname .instancename').first().clone();
+            $nameClone.find('.accesshide, .moodle-helper-test-badge, .moodle-helper-personal-badge').remove();
+            const testName = clean($nameClone.text());
+
+            testsMap.set(testId, {
+                testId,
+                testName: testName || null
+            });
+        });
+
+        const tests = Array.from(testsMap.values());
+        if (!courseId && !tests.length) return;
+
+        const payload = { courseId, courseName, tests };
+        const sig = JSON.stringify(payload);
+        const cacheKey = `mh_meta_course_${courseId || 'unknown'}`;
+        if (sessionStorage.getItem(cacheKey) === sig) return;
+
+        await pushMetaToServer(payload);
+        sessionStorage.setItem(cacheKey, sig);
     }
 
     function formatScore(num) {
@@ -409,10 +535,84 @@
         }
     }
 
+    async function toggleStorageFlag(key, enabledText, disabledText) {
+        const current = await chrome.storage.local.get({ [key]: true });
+        const nextValue = !current[key];
+        await chrome.storage.local.set({ [key]: nextValue });
+        showToast(nextValue ? enabledText : disabledText);
+    }
+
+    document.addEventListener('keydown', async (e) => {
+        if (!e.altKey || !e.shiftKey || e.ctrlKey || e.metaKey || e.repeat) return;
+
+        const target = e.target;
+        if (target && (target.matches('input, textarea, select') || target.isContentEditable)) {
+            return;
+        }
+
+        if (e.code === 'KeyH') {
+            e.preventDefault();
+            await toggleStorageFlag(
+                'hintsEnabled',
+                'Підказки: увімкнено',
+                'Підказки: вимкнено'
+            );
+        } else if (e.code === 'KeyP') {
+            e.preventDefault();
+            await toggleStorageFlag(
+                'showPassedTests',
+                'Пройдені тести: показано',
+                'Пройдені тести: приховано'
+            );
+        }
+    });
+
+    // Якщо вкладку з тестом відкрили у фоні або повернулися на неї — звіряємо стан
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) {
+            runBackgroundHighlight();
+            highlightCourseTests();
+        }
+    });
+
+    window.addEventListener('pageshow', (e) => {
+        if (e.persisted) {
+            runBackgroundHighlight();
+            highlightCourseTests();
+        }
+    });
+
+    chrome.storage.onChanged.addListener((changes, area) => {
+        if (area !== 'local') return;
+
+        if (changes.hintsEnabled || changes.showPassedTests) {
+            if (changes.hintsEnabled && !changes.hintsEnabled.newValue) {
+                clearHighlights();
+            }
+            if (changes.showPassedTests && !changes.showPassedTests.newValue) {
+                clearCourseTestBadges();
+            }
+            runBackgroundHighlight();
+            highlightCourseTests();
+            return;
+        }
+
+        if (changes.quizDatabase) {
+            runBackgroundHighlight();
+        }
+        if (changes.testsStats || changes[PERSONAL_TESTS_KEY]) {
+            highlightCourseTests();
+        }
+    });
+
     $(async function () {
         const path = window.location.pathname;
+        await chrome.storage.local.set({ moodleOrigin: window.location.origin });
 
         collectPersonalScoreFromPage();
+        if (!path.includes('/mod/quiz/review.php')) {
+            await syncPageMetadata().catch(e => console.warn('Meta sync error:', e));
+        }
         await highlightCourseTests();
 
         const regionMain = document.querySelector('#region-main');
@@ -420,7 +620,10 @@
             let timer = null;
             new MutationObserver(() => {
                 clearTimeout(timer);
-                timer = setTimeout(highlightCourseTests, 200);
+                timer = setTimeout(async () => {
+                    await syncPageMetadata().catch(() => {});
+                    await highlightCourseTests();
+                }, 220);
             }).observe(regionMain, { childList: true, subtree: true });
         }
 
@@ -429,10 +632,21 @@
                 const scraped = await universalMoodleParser();
                 if (scraped.length > 0) {
                     await addQuestionsToDatabase(scraped);
-                    const res = await pushToServer(scraped);
+                    const { courseId, courseName } = extractCourseContext();
+                    const testId = extractTestId();
+                    const testName = extractCurrentQuizName(courseName);
+
+                    const res = await pushToServer(scraped, {
+                        testId,
+                        testName,
+                        courseId,
+                        courseName
+                    });
                     if (res) {
                         showToast(`Синхронізовано ${res.merged} питань (всього на сервері: ${res.total})`);
                     }
+                } else {
+                    await syncPageMetadata().catch(() => {});
                 }
             } catch (e) {
                 console.warn('Auto-scrape/push error:', e);
