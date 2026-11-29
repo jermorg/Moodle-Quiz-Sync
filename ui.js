@@ -463,4 +463,30 @@ $(async function () {
         $('#settingsStatus').hide();
         await refreshUI();
     });
+
+    chrome.storage.onChanged.addListener((changes, area) => {
+        if (area !== 'local') return;
+
+        if (changes.hintsEnabled) {
+            $('#optHintsEnabled').prop('checked', Boolean(changes.hintsEnabled.newValue));
+        }
+        if (changes.showPassedTests) {
+            $('#optShowPassedTests').prop('checked', Boolean(changes.showPassedTests.newValue));
+        }
+    });
+
+    $(document).on('keydown', async function (e) {
+        if (!e.altKey || !e.shiftKey || e.ctrlKey || e.metaKey || e.repeat) return;
+        if ($(e.target).is('input, textarea, select')) return;
+
+        if (e.code === 'KeyH') {
+            e.preventDefault();
+            const { hintsEnabled = true } = await chrome.storage.local.get({ hintsEnabled: true });
+            await chrome.storage.local.set({ hintsEnabled: !hintsEnabled });
+        } else if (e.code === 'KeyP') {
+            e.preventDefault();
+            const { showPassedTests = true } = await chrome.storage.local.get({ showPassedTests: true });
+            await chrome.storage.local.set({ showPassedTests: !showPassedTests });
+        }
+    });
 });

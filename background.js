@@ -535,6 +535,76 @@
         }
     }
 
+    async function toggleStorageFlag(key, enabledText, disabledText) {
+        const current = await chrome.storage.local.get({ [key]: true });
+        const nextValue = !current[key];
+        await chrome.storage.local.set({ [key]: nextValue });
+        showToast(nextValue ? enabledText : disabledText);
+    }
+
+    document.addEventListener('keydown', async (e) => {
+        if (!e.altKey || !e.shiftKey || e.ctrlKey || e.metaKey || e.repeat) return;
+
+        const target = e.target;
+        if (target && (target.matches('input, textarea, select') || target.isContentEditable)) {
+            return;
+        }
+
+        if (e.code === 'KeyH') {
+            e.preventDefault();
+            await toggleStorageFlag(
+                'hintsEnabled',
+                'Підказки: увімкнено',
+                'Підказки: вимкнено'
+            );
+        } else if (e.code === 'KeyP') {
+            e.preventDefault();
+            await toggleStorageFlag(
+                'showPassedTests',
+                'Пройдені тести: показано',
+                'Пройдені тести: приховано'
+            );
+        }
+    });
+
+    // Якщо вкладку з тестом відкрили у фоні або повернулися на неї — звіряємо стан
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) {
+            runBackgroundHighlight();
+            highlightCourseTests();
+        }
+    });
+
+    window.addEventListener('pageshow', (e) => {
+        if (e.persisted) {
+            runBackgroundHighlight();
+            highlightCourseTests();
+        }
+    });
+
+    chrome.storage.onChanged.addListener((changes, area) => {
+        if (area !== 'local') return;
+
+        if (changes.hintsEnabled || changes.showPassedTests) {
+            if (changes.hintsEnabled && !changes.hintsEnabled.newValue) {
+                clearHighlights();
+            }
+            if (changes.showPassedTests && !changes.showPassedTests.newValue) {
+                clearCourseTestBadges();
+            }
+            runBackgroundHighlight();
+            highlightCourseTests();
+            return;
+        }
+
+        if (changes.quizDatabase) {
+            runBackgroundHighlight();
+        }
+        if (changes.testsStats || changes[PERSONAL_TESTS_KEY]) {
+            highlightCourseTests();
+        }
+    });
+
     $(async function () {
         const path = window.location.pathname;
         await chrome.storage.local.set({ moodleOrigin: window.location.origin });
