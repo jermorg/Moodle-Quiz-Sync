@@ -93,28 +93,56 @@
   <!-- Екран налаштувань -->
   <main id="settingsView" class="panel active">
     <section id="hintsSettingCard" class="card settings-card" style="display: none; margin-bottom: 10px;">
-      <div class="setting-row">
-        <div class="setting-info">
-          <span class="setting-name">Підказки</span>
-          <span class="setting-desc">Підсвічувати правильні або неправильні відповіді</span>
+      <div class="setting-block">
+        <div class="setting-row">
+          <div class="setting-info">
+            <span class="setting-name">Підказки</span>
+            <span class="setting-desc">Підсвічувати правильні або неправильні відповіді</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="optHintsEnabled" checked>
+            <span class="slider"></span>
+          </label>
         </div>
-        <label class="switch">
-          <input type="checkbox" id="optHintsEnabled" checked>
-          <span class="slider"></span>
-        </label>
+
+        <div class="shortcut-row">
+          <span class="shortcut-label">Комбінація клавіш</span>
+          <div class="shortcut-controls">
+            <button type="button" class="shortcut-btn" data-action="hints" id="shortcutHintsBtn" title="Натисніть, щоб змінити комбінацію">
+              Alt + Shift + H
+            </button>
+            <button type="button" class="shortcut-reset-btn" data-action="hints" title="Скинути за замовчуванням">
+              ↺
+            </button>
+          </div>
+        </div>
       </div>
 
       <div class="divider" style="margin: 2px 0;"></div>
 
-      <div class="setting-row">
-        <div class="setting-info">
-          <span class="setting-name">Показувати пройдені тести</span>
-          <span class="setting-desc">Локальна позначка та максимальний бал біля тесту</span>
+      <div class="setting-block">
+        <div class="setting-row">
+          <div class="setting-info">
+            <span class="setting-name">Показувати пройдені тести</span>
+            <span class="setting-desc">Локальна позначка та максимальний бал біля тесту</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="optShowPassedTests" checked>
+            <span class="slider"></span>
+          </label>
         </div>
-        <label class="switch">
-          <input type="checkbox" id="optShowPassedTests" checked>
-          <span class="slider"></span>
-        </label>
+
+        <div class="shortcut-row">
+          <span class="shortcut-label">Комбінація клавіш</span>
+          <div class="shortcut-controls">
+            <button type="button" class="shortcut-btn" data-action="passedTests" id="shortcutPassedBtn" title="Натисніть, щоб змінити комбінацію">
+              Alt + Shift + P
+            </button>
+            <button type="button" class="shortcut-reset-btn" data-action="passedTests" title="Скинути за замовчуванням">
+              ↺
+            </button>
+          </div>
+        </div>
       </div>
     </section>
 

@@ -882,3 +882,74 @@ button.red:hover:not(:disabled) {
     max-width: none;
   }
 }
+
+.setting-block {
+  padding: 2px 0 4px;
+}
+
+.shortcut-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 0 6px;
+}
+
+.shortcut-label {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.shortcut-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.shortcut-btn {
+  flex: none;
+  height: 25px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border-card);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.shortcut-btn:hover:not(:disabled) {
+  background: var(--divider);
+  border-color: var(--text-muted);
+}
+
+.shortcut-btn.is-recording {
+  border-color: var(--oneui-blue);
+  background: var(--oneui-blue-soft);
+  color: var(--oneui-blue);
+  box-shadow: 0 0 0 2px var(--oneui-blue-soft);
+}
+
+.shortcut-reset-btn {
+  flex: none;
+  width: 25px;
+  height: 25px;
+  padding: 0;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.shortcut-reset-btn:hover:not(:disabled) {
+  background: var(--bg-input);
+  color: var(--text-primary);
+}

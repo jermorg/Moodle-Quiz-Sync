@@ -6,6 +6,16 @@ import {
     pullFromServer
 } from './shared/sync.js';
 
+import {
+    SHORTCUTS_STORAGE_KEY,
+    DEFAULT_SHORTCUTS,
+    formatShortcut,
+    formatModifiersPreview,
+    parseKeyboardEvent,
+    matchesShortcut,
+    getShortcutsConfig
+} from './shared/shortcuts.js';
+
 const PERSONAL_TESTS_KEY = 'personalCompletedTests';
 const DEFAULT_MOODLE_ORIGIN = 'https://dist.nupp.edu.ua';
 
@@ -14,6 +24,12 @@ let currentView = 'dashboard';
 let currentFilter = 'all';
 let searchQuery = '';
 const expandedCourses = new Set();
+
+let activeShortcuts = {
+    hints: { ...DEFAULT_SHORTCUTS.hints },
+    passedTests: { ...DEFAULT_SHORTCUTS.passedTests }
+};
+let recordingAction = null;
 
 function formatTime(ts) {
     if (!ts) return 'ще не було';
@@ -53,9 +69,37 @@ function escapeHtml(str) {
         .replace(/"/g, '&quot;');
 }
 
+function renderShortcutButtons() {
+    $('#shortcutHintsBtn')
+        .toggleClass('is-recording', recordingAction === 'hints')
+        .text(
+            recordingAction === 'hints'
+                ? 'Натисніть комбінацію...'
+                : formatShortcut(activeShortcuts.hints)
+        );
+
+    $('#shortcutPassedBtn')
+        .toggleClass('is-recording', recordingAction === 'passedTests')
+        .text(
+            recordingAction === 'passedTests'
+                ? 'Натисніть комбінацію...'
+                : formatShortcut(activeShortcuts.passedTests)
+        );
+}
+
+async function saveShortcutsConfig(nextConfig) {
+    activeShortcuts = nextConfig;
+    await chrome.storage.local.set({ [SHORTCUTS_STORAGE_KEY]: nextConfig });
+    renderShortcutButtons();
+}
+
 function switchView(viewName) {
     if (!isConnected) {
         viewName = 'settings';
+    }
+    if (recordingAction) {
+        recordingAction = null;
+        renderShortcutButtons();
     }
     currentView = viewName;
 
@@ -300,6 +344,9 @@ async function refreshUI(preserveView = false) {
     $('#optHintsEnabled').prop('checked', Boolean(hintsEnabled));
     $('#optShowPassedTests').prop('checked', Boolean(showPassedTests));
 
+    activeShortcuts = await getShortcutsConfig();
+    renderShortcutButtons();
+
     const $pill = $('#connPill');
     const $connText = $('#connText');
 
@@ -392,6 +439,32 @@ $(async function () {
         await chrome.storage.local.set({ showPassedTests: $(this).is(':checked') });
     });
 
+    $('.shortcut-btn').on('click', function (e) {
+        e.stopPropagation();
+        const action = $(this).data('action');
+        recordingAction = recordingAction === action ? null : action;
+        $('#settingsStatus').hide();
+        renderShortcutButtons();
+    });
+
+    $('.shortcut-reset-btn').on('click', async function (e) {
+        e.stopPropagation();
+        const action = $(this).data('action');
+        recordingAction = null;
+        $('#settingsStatus').hide();
+        await saveShortcutsConfig({
+            ...activeShortcuts,
+            [action]: { ...DEFAULT_SHORTCUTS[action] }
+        });
+    });
+
+    $(document).on('click', function () {
+        if (recordingAction) {
+            recordingAction = null;
+            renderShortcutButtons();
+        }
+    });
+
     $('#toggleTokenVis').on('click', function () {
         const $input = $('#apiToken');
         const isPass = $input.attr('type') === 'password';
@@ -473,17 +546,71 @@ $(async function () {
         if (changes.showPassedTests) {
             $('#optShowPassedTests').prop('checked', Boolean(changes.showPassedTests.newValue));
         }
+        if (changes[SHORTCUTS_STORAGE_KEY]) {
+            getShortcutsConfig().then((cfg) => {
+                activeShortcuts = cfg;
+                renderShortcutButtons();
+            });
+        }
     });
 
     $(document).on('keydown', async function (e) {
-        if (!e.altKey || !e.shiftKey || e.ctrlKey || e.metaKey || e.repeat) return;
-        if ($(e.target).is('input, textarea, select')) return;
+        if (recordingAction) {
+            e.preventDefault();
+            e.stopPropagation();
 
-        if (e.code === 'KeyH') {
+            if (e.code === 'Escape') {
+                recordingAction = null;
+                renderShortcutButtons();
+                return;
+            }
+
+            if ((e.code === 'Backspace' || e.code === 'Delete') && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+                const targetAction = recordingAction;
+                recordingAction = null;
+                await saveShortcutsConfig({
+                    ...activeShortcuts,
+                    [targetAction]: null
+                });
+                return;
+            }
+
+            const parsed = parseKeyboardEvent(e);
+            if (parsed.status === 'pending') {
+                const $activeBtn = recordingAction === 'hints' ? $('#shortcutHintsBtn') : $('#shortcutPassedBtn');
+                $activeBtn.text(formatModifiersPreview(e));
+                return;
+            }
+
+            if (parsed.status === 'invalid') {
+                $('#settingsStatus').show().html(`<span style="color:var(--oneui-amber)">${parsed.reason}</span>`);
+                return;
+            }
+
+            const targetAction = recordingAction;
+            const otherAction = targetAction === 'hints' ? 'passedTests' : 'hints';
+            recordingAction = null;
+            $('#settingsStatus').hide();
+
+            const updated = {
+                ...activeShortcuts,
+                [targetAction]: parsed.shortcut
+            };
+            if (activeShortcuts[otherAction] && matchesShortcut(e, activeShortcuts[otherAction])) {
+                updated[otherAction] = null;
+            }
+
+            await saveShortcutsConfig(updated);
+            return;
+        }
+
+        if (e.repeat || $(e.target).is('input, textarea, select')) return;
+
+        if (matchesShortcut(e, activeShortcuts.hints)) {
             e.preventDefault();
             const { hintsEnabled = true } = await chrome.storage.local.get({ hintsEnabled: true });
             await chrome.storage.local.set({ hintsEnabled: !hintsEnabled });
-        } else if (e.code === 'KeyP') {
+        } else if (matchesShortcut(e, activeShortcuts.passedTests)) {
             e.preventDefault();
             const { showPassedTests = true } = await chrome.storage.local.get({ showPassedTests: true });
             await chrome.storage.local.set({ showPassedTests: !showPassedTests });

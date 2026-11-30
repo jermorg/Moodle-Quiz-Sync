@@ -18,6 +18,12 @@
         chrome.runtime.getURL('shared/sync.js')
     );
 
+    const {
+        SHORTCUTS_STORAGE_KEY,
+        matchesShortcut,
+        getShortcutsConfig
+    } = await import(chrome.runtime.getURL('shared/shortcuts.js'));
+
     const { universalMoodleParser } = await import(
         chrome.runtime.getURL('parser/parser.js')
     );
@@ -27,6 +33,7 @@
 
     let highlightRunId = 0;
     let courseBadgesRunId = 0;
+    let customShortcuts = await getShortcutsConfig();
 
     async function getFeatureFlags() {
         const { hintsEnabled = true, showPassedTests = true } = await chrome.storage.local.get({
@@ -543,21 +550,21 @@
     }
 
     document.addEventListener('keydown', async (e) => {
-        if (!e.altKey || !e.shiftKey || e.ctrlKey || e.metaKey || e.repeat) return;
+        if (e.repeat) return;
 
         const target = e.target;
         if (target && (target.matches('input, textarea, select') || target.isContentEditable)) {
             return;
         }
 
-        if (e.code === 'KeyH') {
+        if (matchesShortcut(e, customShortcuts.hints)) {
             e.preventDefault();
             await toggleStorageFlag(
                 'hintsEnabled',
                 'Підказки: увімкнено',
                 'Підказки: вимкнено'
             );
-        } else if (e.code === 'KeyP') {
+        } else if (matchesShortcut(e, customShortcuts.passedTests)) {
             e.preventDefault();
             await toggleStorageFlag(
                 'showPassedTests',
@@ -567,7 +574,6 @@
         }
     });
 
-    // Якщо вкладку з тестом відкрили у фоні або повернулися на неї — звіряємо стан
     document.addEventListener('visibilitychange', () => {
         if (!document.hidden) {
             runBackgroundHighlight();
@@ -584,6 +590,12 @@
 
     chrome.storage.onChanged.addListener((changes, area) => {
         if (area !== 'local') return;
+
+        if (changes[SHORTCUTS_STORAGE_KEY]) {
+            getShortcutsConfig().then((cfg) => {
+                customShortcuts = cfg;
+            });
+        }
 
         if (changes.hintsEnabled || changes.showPassedTests) {
             if (changes.hintsEnabled && !changes.hintsEnabled.newValue) {
@@ -657,22 +669,5 @@
         await pullFromServer().catch(e => console.warn('Sync pull error:', e));
         await runBackgroundHighlight();
         await highlightCourseTests();
-    });
-
-    chrome.storage.onChanged.addListener((changes, area) => {
-        if (area !== 'local') return;
-
-        if (changes.hintsEnabled || changes.showPassedTests) {
-            runBackgroundHighlight();
-            highlightCourseTests();
-            return;
-        }
-
-        if (changes.quizDatabase) {
-            runBackgroundHighlight();
-        }
-        if (changes.testsStats || changes[PERSONAL_TESTS_KEY]) {
-            highlightCourseTests();
-        }
     });
 })();
