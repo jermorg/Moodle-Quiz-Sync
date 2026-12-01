@@ -34,6 +34,16 @@
 
   <!-- Головний екран -->
   <main id="dashboardView" class="panel">
+    <section id="profileCard" class="card settings-card" style="margin-bottom: 10px; padding: 10px 12px;">
+      <div class="setting-row">
+        <div class="setting-info">
+          <span id="profileTitle" class="setting-name">Профіль Moodle не визначено</span>
+          <span id="profileSubtitle" class="setting-desc">Відкрийте будь-яку сторінку Moodle для привʼязки</span>
+        </div>
+        <span id="profileIdBadge" class="test-result-pill is-passed" style="display: none;">ID: —</span>
+      </div>
+    </section>
+
     <div class="stats-grid">
       <div class="stat-card">
         <div class="stat-top">
@@ -123,8 +133,8 @@
       <div class="setting-block">
         <div class="setting-row">
           <div class="setting-info">
-            <span class="setting-name">Показувати пройдені тести</span>
-            <span class="setting-desc">Локальна позначка та максимальний бал біля тесту</span>
+            <span class="setting-name">Показувати бал тесту</span>
+            <span class="setting-desc">Позначка та максимальний бал біля тесту</span>
           </div>
           <label class="switch">
             <input type="checkbox" id="optShowPassedTests" checked>

@@ -42,11 +42,11 @@ export const extractQuestionId = ($block) => {
 
     let foundId = null;
     $block.find('.qtext img, .answer img').each((_, img) => {
-    const urlMatch = ($(img).attr('src') || '').match(/\/questiontext\/\d+\/\d+\/(\d+)\//);
-    if (urlMatch) {
-        foundId = urlMatch[1];
-        return false; // break
-    }
+        const urlMatch = ($(img).attr('src') || '').match(/\/questiontext\/\d+\/\d+\/(\d+)\//);
+        if (urlMatch) {
+            foundId = urlMatch[1];
+            return false;
+        }
     });
     return foundId;
 };
@@ -57,13 +57,42 @@ export const extractMediaSignatures = ($container) => {
         const src = ($(el).attr('src') || '').split('?')[0];
         if (!src) return '';
 
-        // Витягуємо стабільний ID запису (/question/answer/<qubaid>/<slot>/<answer_id>/file.png
-        // або /question/questiontext/<qubaid>/<slot>/<qid>/file.png)
         const moodleMatch = src.match(/\/question\/(?:answer|questiontext)\/\d+\/\d+\/(\d+)\/([^/]+)$/);
         if (moodleMatch) {
             return `${moodleMatch[1]}/${moodleMatch[2]}`;
         }
-        
+
         return src.split('/').pop() || '';
     }).get().filter(Boolean);
 };
+
+export function extractMoodleIdentity() {
+    const siteUrl = window.location.origin;
+    let userId = null;
+
+    const userMenuEl = document.querySelector('[data-userid]');
+    if (userMenuEl?.dataset?.userid) {
+        userId = String(userMenuEl.dataset.userid);
+    }
+
+    if (!userId) {
+        const profileLink = document.querySelector('a[href*="/user/profile.php?id="], a[href*="/user/view.php?id="]');
+        if (profileLink) {
+            try {
+                const url = new URL(profileLink.href, siteUrl);
+                const id = url.searchParams.get('id');
+                if (id) userId = String(id);
+            } catch {}
+        }
+    }
+
+    if (!userId) {
+        const match = document.body.className.match(/\buserid-(\d+)\b/);
+        if (match) userId = match[1];
+    }
+
+    const userNameEl = document.querySelector('.userbutton .usertext, #user-menu-toggle .usertext');
+    const userName = userNameEl ? clean(userNameEl.textContent) : null;
+
+    return { siteUrl, userId, userName };
+}
