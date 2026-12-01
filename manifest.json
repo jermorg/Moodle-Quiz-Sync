@@ -1,7 +1,7 @@
 {
     "manifest_version": 3,
     "name": "Moodle Quiz Sync",
-    "version": "1.4.0",
+    "version": "1.5.0",
     "description": "Автоматичний збір та підсвічування відповідей у тестах Moodle",
     "browser_specific_settings": {
         "gecko": {
@@ -33,7 +33,7 @@
     "content_scripts": [
         {
             "matches": [
-                "https://dist.nupp.edu.ua/*"
+                "https://*/*"
             ],
             "css": [
                 "styles/background.css"
@@ -53,7 +53,7 @@
                 "shared/*.js"
             ],
             "matches": [
-                "https://dist.nupp.edu.ua/*"
+                "https://*/*"
             ]
         }
     ]
