@@ -20,6 +20,10 @@ export async function getDatabase() {
     return data[STORAGE_KEY] || {};
 }
 
+export async function clearDatabase() {
+    await chrome.storage.local.set({ [STORAGE_KEY]: {} });
+}
+
 export function lookupQuestion(db, qid, fingerprint) {
     if (!db) return null;
     if (qid && db[`qid:${qid}`]) return db[`qid:${qid}`];
@@ -31,11 +35,8 @@ export async function findQuestionEntry(qid, fingerprint) {
     return lookupQuestion(db, qid, fingerprint);
 }
 
-export async function addQuestionsToDatabase(items) {
+function mergeItemsIntoMap(db, items) {
     const list = Array.isArray(items) ? items : [items];
-    if (!list.length) return { total: 0, addedCount: 0, updatedCount: 0 };
-
-    const db = await getDatabase();
     let addedCount = 0;
     let updatedCount = 0;
 
@@ -87,6 +88,23 @@ export async function addQuestionsToDatabase(items) {
         }
     }
 
+    return { addedCount, updatedCount };
+}
+
+export async function addQuestionsToDatabase(items) {
+    const list = Array.isArray(items) ? items : [items];
+    if (!list.length) return { total: 0, addedCount: 0, updatedCount: 0 };
+
+    const db = await getDatabase();
+    const { addedCount, updatedCount } = mergeItemsIntoMap(db, list);
+
     await chrome.storage.local.set({ [STORAGE_KEY]: db });
     return { total: Object.keys(db).length, addedCount, updatedCount };
+}
+
+export async function replaceDatabase(items) {
+    const freshDb = {};
+    const { addedCount } = mergeItemsIntoMap(freshDb, items || []);
+    await chrome.storage.local.set({ [STORAGE_KEY]: freshDb });
+    return { total: Object.keys(freshDb).length, addedCount, updatedCount: 0 };
 }

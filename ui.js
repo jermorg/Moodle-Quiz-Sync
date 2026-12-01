@@ -1,4 +1,8 @@
 import {
+    PERSONAL_TESTS_KEY,
+    ACTIVE_PROFILE_KEY,
+    getCachedPersonalTests,
+    pullProfileFromServer,
     getSyncConfig,
     saveSyncConfig,
     clearSyncConfig,
@@ -16,7 +20,6 @@ import {
     getShortcutsConfig
 } from './shared/shortcuts.js';
 
-const PERSONAL_TESTS_KEY = 'personalCompletedTests';
 const DEFAULT_MOODLE_ORIGIN = 'https://dist.nupp.edu.ua';
 
 let isConnected = false;
@@ -67,6 +70,53 @@ function escapeHtml(str) {
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;');
+}
+
+async function getActiveTabOrigin() {
+    try {
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (tab?.url && /^https?:\/\//i.test(tab.url)) {
+            return new URL(tab.url).origin;
+        }
+    } catch {}
+    return null;
+}
+
+async function getResolvedActiveProfile() {
+    const [tabOrigin, storage] = await Promise.all([
+        getActiveTabOrigin(),
+        chrome.storage.local.get([ACTIVE_PROFILE_KEY, 'moodleOrigin'])
+    ]);
+
+    const profile = storage[ACTIVE_PROFILE_KEY] || null;
+    const fallbackOrigin = tabOrigin || storage.moodleOrigin || DEFAULT_MOODLE_ORIGIN;
+
+    if (profile?.siteUrl && profile?.userId) {
+        if (!tabOrigin || tabOrigin === profile.siteUrl) {
+            return profile;
+        }
+    }
+
+    return {
+        siteUrl: fallbackOrigin,
+        userId: null,
+        userName: null
+    };
+}
+
+function renderProfileCard(profile) {
+    const host = getHostLabel(profile.siteUrl || DEFAULT_MOODLE_ORIGIN);
+
+    if (profile?.userId) {
+        const displayName = profile.userName ? cleanDisplayTitle(profile.userName) : 'Користувач Moodle';
+        $('#profileTitle').text(displayName);
+        $('#profileSubtitle').text(host);
+        $('#profileIdBadge').text(`ID: ${profile.userId}`).show();
+    } else {
+        $('#profileTitle').text('Профіль Moodle не визначено');
+        $('#profileSubtitle').text(`Оновіть сторінку ${host} або увійдіть в акаунт`);
+        $('#profileIdBadge').hide();
+    }
 }
 
 function renderShortcutButtons() {
@@ -121,15 +171,19 @@ function switchView(viewName) {
 }
 
 async function renderCoursesList() {
-    const storage = await chrome.storage.local.get([
-        'testsStats',
-        'coursesMap',
-        PERSONAL_TESTS_KEY
-    ]);
+    if (!isConnected) {
+        $('#coursesList').empty();
+        return;
+    }
+
+    const profile = await getResolvedActiveProfile();
+    const storage = await chrome.storage.local.get(['testsStats', 'coursesMap']);
 
     const testsStats = storage.testsStats || {};
     const coursesMap = storage.coursesMap || {};
-    const personalTests = storage[PERSONAL_TESTS_KEY] || {};
+    const personalTests = profile.userId
+        ? await getCachedPersonalTests(profile.siteUrl, profile.userId)
+        : {};
 
     const allTestIds = Object.keys(testsStats);
     let totalCount = 0;
@@ -321,11 +375,12 @@ async function renderCoursesList() {
 }
 
 async function openTestInMoodle(testId) {
-    const { moodleOrigin = DEFAULT_MOODLE_ORIGIN } = await chrome.storage.local.get('moodleOrigin');
-    const targetUrl = `${moodleOrigin}/mod/quiz/view.php?id=${encodeURIComponent(testId)}`;
+    const profile = await getResolvedActiveProfile();
+    const origin = profile.siteUrl || DEFAULT_MOODLE_ORIGIN;
+    const targetUrl = `${origin}/mod/quiz/view.php?id=${encodeURIComponent(testId)}`;
 
     const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (activeTab?.id && activeTab.url && activeTab.url.startsWith(moodleOrigin)) {
+    if (activeTab?.id && activeTab.url && activeTab.url.startsWith(origin)) {
         await chrome.tabs.update(activeTab.id, { url: targetUrl });
     } else {
         await chrome.tabs.create({ url: targetUrl });
@@ -355,9 +410,11 @@ async function refreshUI(preserveView = false) {
             'quizDatabase',
             'testsStats'
         ]);
+        const profile = await getResolvedActiveProfile();
 
         $('#statQuestions').text(Object.keys(quizDatabase).length);
         $('#statTests').text(Object.keys(testsStats).length);
+        renderProfileCard(profile);
 
         const host = getHostLabel(config.serverUrl);
         $('#serverUrl').val(config.serverUrl);
@@ -381,6 +438,8 @@ async function refreshUI(preserveView = false) {
         $pill.removeClass('online').removeAttr('title');
         $connText.text('Офлайн');
 
+        $('#statQuestions').text('0');
+        $('#statTests').text('0');
         $('#settingsToggleBtn, #disconnectBtn, #hintsSettingCard').hide();
         $('#connectBtn').text('Підключити');
         switchView('settings');
@@ -389,6 +448,16 @@ async function refreshUI(preserveView = false) {
 
 $(async function () {
     await refreshUI();
+
+    if (isConnected) {
+        const profile = await getResolvedActiveProfile();
+        Promise.all([
+            pullFromServer(false),
+            profile.userId ? pullProfileFromServer(profile.siteUrl, profile.userId, { force: true }) : Promise.resolve()
+        ])
+            .then(() => refreshUI(true))
+            .catch(() => {});
+    }
 
     $('#openCoursesCard').on('click', function () {
         if (!isConnected) return;
@@ -498,6 +567,12 @@ $(async function () {
             const ping = await testServerConnection(url, token);
             await saveSyncConfig(url, token);
             await pullFromServer(true);
+
+            const profile = await getResolvedActiveProfile();
+            if (profile.userId) {
+                await pullProfileFromServer(profile.siteUrl, profile.userId, { force: true }).catch(() => {});
+            }
+
             await refreshUI(true);
             $status.html(
                 `Підключено! На сервері: <b>${ping.totalQuestions}</b> питань у <b>${ping.totalTests || 0}</b> тестах.`
@@ -517,6 +592,12 @@ $(async function () {
         const $btn = $(this).prop('disabled', true).text('Оновлення...');
         try {
             const added = await pullFromServer(true);
+
+            const profile = await getResolvedActiveProfile();
+            if (profile.userId) {
+                await pullProfileFromServer(profile.siteUrl, profile.userId, { force: true });
+            }
+
             await refreshUI(true);
             $('#syncStatus').html(
                 `Базу оновлено з сервера (завантажено записів: <b>${added ?? 0}</b>).`
@@ -530,7 +611,6 @@ $(async function () {
 
     $('#disconnectBtn').on('click', async function () {
         await clearSyncConfig();
-        await chrome.storage.local.remove(['quizDatabase', 'testsStats', 'coursesMap']);
         $('#serverUrl').val('');
         $('#apiToken').val('');
         $('#settingsStatus').hide();
@@ -551,6 +631,9 @@ $(async function () {
                 activeShortcuts = cfg;
                 renderShortcutButtons();
             });
+        }
+        if (changes[ACTIVE_PROFILE_KEY] || changes[PERSONAL_TESTS_KEY] || changes.quizDatabase || changes.testsStats) {
+            refreshUI(true);
         }
     });
 

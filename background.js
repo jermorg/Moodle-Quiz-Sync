@@ -1,5 +1,15 @@
 (async function () {
     if (window.__moodleHelperInitialized) return;
+
+    function isMoodlePage() {
+        const bodyId = document.body?.id || '';
+        if (bodyId.startsWith('page-')) return true;
+        if (document.querySelector('meta[name="keywords"][content*="moodle" i]')) return true;
+        if (document.querySelector('script[src*="/lib/javascript.php"], link[href*="/theme/styles.php"]')) return true;
+        return false;
+    }
+
+    if (!isMoodlePage()) return;
     window.__moodleHelperInitialized = true;
 
     const {
@@ -7,16 +17,25 @@
         makeHash,
         extractTestId,
         extractQuestionId,
-        extractMediaSignatures
+        extractMediaSignatures,
+        extractMoodleIdentity
     } = await import(chrome.runtime.getURL('shared/utils.js'));
 
     const { getDatabase, lookupQuestion, addQuestionsToDatabase } = await import(
         chrome.runtime.getURL('database/db.js')
     );
 
-    const { pullFromServer, pushToServer, pushMetaToServer } = await import(
-        chrome.runtime.getURL('shared/sync.js')
-    );
+    const {
+        PERSONAL_TESTS_KEY,
+        getSyncConfig,
+        setActiveMoodleProfile,
+        getCachedPersonalTests,
+        pullFromServer,
+        pullProfileFromServer,
+        pushSingleTestResultToServer,
+        pushToServer,
+        pushMetaToServer
+    } = await import(chrome.runtime.getURL('shared/sync.js'));
 
     const {
         SHORTCUTS_STORAGE_KEY,
@@ -29,11 +48,16 @@
     );
 
     const $ = window.jQuery;
-    const PERSONAL_TESTS_KEY = 'personalCompletedTests';
 
     let highlightRunId = 0;
     let courseBadgesRunId = 0;
+    let currentIdentity = { siteUrl: window.location.origin, userId: null, userName: null };
     let customShortcuts = await getShortcutsConfig();
+
+    async function isServerConfigured() {
+        const config = await getSyncConfig();
+        return Boolean(config?.serverUrl && config?.token);
+    }
 
     async function getFeatureFlags() {
         const { hintsEnabled = true, showPassedTests = true } = await chrome.storage.local.get({
@@ -117,6 +141,8 @@
     }
 
     async function syncPageMetadata() {
+        if (!(await isServerConfigured())) return;
+
         const path = window.location.pathname;
         const { courseId, courseName } = extractCourseContext();
 
@@ -189,33 +215,10 @@
         return { earned, max };
     }
 
-    async function savePersonalTestResult(testId, scoreObj) {
-        if (!testId) return;
-
-        const data = await chrome.storage.local.get(PERSONAL_TESTS_KEY);
-        const map = data[PERSONAL_TESTS_KEY] || {};
-        const prev = map[testId];
-
-        const nextEarned = scoreObj ? scoreObj.earned : (prev?.earned ?? null);
-        const nextMax = scoreObj ? scoreObj.max : (prev?.max ?? null);
-
-        if (prev && prev.earned !== null && nextEarned !== null && prev.earned > nextEarned) {
-            return;
-        }
-
-        map[testId] = {
-            earned: nextEarned,
-            max: nextMax,
-            updatedAt: Date.now()
-        };
-
-        await chrome.storage.local.set({ [PERSONAL_TESTS_KEY]: map });
-    }
-
-    function collectPersonalScoreFromPage() {
+    function extractPageTestOutcome() {
         const path = window.location.pathname;
         const testId = extractTestId();
-        if (!testId) return;
+        if (!testId) return null;
 
         if (path.includes('/mod/quiz/review.php')) {
             let foundScore = null;
@@ -231,8 +234,7 @@
                 }
             });
 
-            savePersonalTestResult(testId, foundScore);
-            return;
+            return { testId, isCompleted: true, scoreObj: foundScore };
         }
 
         if (path.includes('/mod/quiz/view.php')) {
@@ -254,10 +256,13 @@
                 });
             }
 
-            if (bestScore || $('table.quizattemptsummary tbody tr').length > 0) {
-                savePersonalTestResult(testId, bestScore);
+            const hasAttempts = Boolean(bestScore) || $('table.quizattemptsummary tbody tr').length > 0;
+            if (hasAttempts) {
+                return { testId, isCompleted: true, scoreObj: bestScore };
             }
         }
+
+        return null;
     }
 
     function showToast(text, isError = false) {
@@ -317,6 +322,11 @@
 
         const currentRunId = ++courseBadgesRunId;
 
+        if (!(await isServerConfigured())) {
+            clearCourseTestBadges();
+            return;
+        }
+
         const { hintsEnabled, showPassedTests } = await getFeatureFlags();
         if (currentRunId !== courseBadgesRunId) return;
 
@@ -325,13 +335,16 @@
             return;
         }
 
-        const storage = await chrome.storage.local.get(['testsStats', PERSONAL_TESTS_KEY]);
+        const storage = await chrome.storage.local.get(['testsStats']);
+        const personalTests = (showPassedTests && currentIdentity.userId)
+            ? await getCachedPersonalTests(currentIdentity.siteUrl, currentIdentity.userId)
+            : {};
+
         if (currentRunId !== courseBadgesRunId) return;
 
         clearCourseTestBadges();
 
         const testsStats = hintsEnabled ? (storage.testsStats || {}) : {};
-        const personalTests = showPassedTests ? (storage[PERSONAL_TESTS_KEY] || {}) : {};
 
         $('ul[data-for="cmlist"] li.activity.modtype_quiz, li.activity.quiz').each((_, liEl) => {
             const $li = $(liEl);
@@ -392,6 +405,11 @@
 
     async function runBackgroundHighlight() {
         const currentRunId = ++highlightRunId;
+
+        if (!(await isServerConfigured())) {
+            clearHighlights();
+            return;
+        }
 
         const { hintsEnabled } = await getFeatureFlags();
         if (currentRunId !== highlightRunId) return;
@@ -609,6 +627,12 @@
             return;
         }
 
+        if (changes.syncConfig) {
+            runBackgroundHighlight();
+            highlightCourseTests();
+            return;
+        }
+
         if (changes.quizDatabase) {
             runBackgroundHighlight();
         }
@@ -619,12 +643,25 @@
 
     $(async function () {
         const path = window.location.pathname;
-        await chrome.storage.local.set({ moodleOrigin: window.location.origin });
+        currentIdentity = extractMoodleIdentity();
 
-        collectPersonalScoreFromPage();
+        await chrome.storage.local.set({ moodleOrigin: currentIdentity.siteUrl });
+        if (currentIdentity.userId) {
+            await setActiveMoodleProfile(currentIdentity);
+        }
+
+        if (!(await isServerConfigured())) {
+            clearHighlights();
+            clearCourseTestBadges();
+            return;
+        }
+
+        const pageOutcome = extractPageTestOutcome();
+
         if (!path.includes('/mod/quiz/review.php')) {
             await syncPageMetadata().catch(e => console.warn('Meta sync error:', e));
         }
+
         await highlightCourseTests();
 
         const regionMain = document.querySelector('#region-main');
@@ -639,6 +676,8 @@
             }).observe(regionMain, { childList: true, subtree: true });
         }
 
+        let profileSyncedThisLoad = false;
+
         if (path.includes('/mod/quiz/review.php')) {
             try {
                 const scraped = await universalMoodleParser();
@@ -652,9 +691,15 @@
                         testId,
                         testName,
                         courseId,
-                        courseName
+                        courseName,
+                        siteUrl: currentIdentity.siteUrl,
+                        userId: currentIdentity.userId,
+                        personalResult: pageOutcome?.scoreObj
+                            ? { earned: pageOutcome.scoreObj.earned, max: pageOutcome.scoreObj.max, updatedAt: Date.now() }
+                            : null
                     });
                     if (res) {
+                        profileSyncedThisLoad = Boolean(currentIdentity.userId && res.completedTests);
                         showToast(`Синхронізовано ${res.merged} питань (всього на сервері: ${res.total})`);
                     }
                 } else {
@@ -666,7 +711,24 @@
             }
         }
 
+        if (currentIdentity.userId && pageOutcome?.isCompleted && !profileSyncedThisLoad) {
+            await pushSingleTestResultToServer(
+                currentIdentity.siteUrl,
+                currentIdentity.userId,
+                pageOutcome.testId,
+                pageOutcome.scoreObj
+            ).then(() => {
+                profileSyncedThisLoad = true;
+            }).catch(e => console.warn('Profile result push error:', e));
+        }
+
         await pullFromServer().catch(e => console.warn('Sync pull error:', e));
+
+        if (currentIdentity.userId && !profileSyncedThisLoad) {
+            await pullProfileFromServer(currentIdentity.siteUrl, currentIdentity.userId)
+                .catch(e => console.warn('Profile pull error:', e));
+        }
+
         await runBackgroundHighlight();
         await highlightCourseTests();
     });
