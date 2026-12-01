@@ -2,7 +2,9 @@ import {
     PERSONAL_TESTS_KEY,
     ACTIVE_PROFILE_KEY,
     getCachedPersonalTests,
+    toggleManualTestStatus,
     pullProfileFromServer,
+    forceSyncAll,
     getSyncConfig,
     saveSyncConfig,
     clearSyncConfig,
@@ -350,11 +352,13 @@ async function renderCoursesList() {
                 ? `Підказки в базі: ${t.solved} з ${t.total}`
                 : 'Ще немає в базі';
 
+            const toggleTitle = !profile.userId
+                ? 'Відкрийте Moodle для привʼязки профілю'
+                : (t.isCompleted ? 'Позначити як не пройдений' : 'Позначити як пройдений');
+
             const $row = $(`
                 <div class="test-row ${t.isCompleted ? 'is-completed' : 'is-uncompleted'}" role="button" tabindex="0" title="Перейти до тесту в Moodle">
-                    <span class="test-status-icon ${t.isCompleted ? 'is-done' : ''}" aria-hidden="true">
-                        ${t.isCompleted ? '✓' : ''}
-                    </span>
+                    <button type="button" class="test-status-btn ${t.isCompleted ? 'is-done' : ''}" title="${toggleTitle}" aria-label="${toggleTitle}"></button>
                     <div class="test-row-body">
                         <div class="test-row-title">${escapeHtml(t.testName)}</div>
                         <div class="test-row-sub">${dbSubtext}</div>
@@ -364,6 +368,21 @@ async function renderCoursesList() {
                     </div>
                 </div>
             `);
+
+            $row.find('.test-status-btn').on('click', async (e) => {
+                e.stopPropagation();
+                if (!profile.userId) return;
+
+                const $btn = $(e.currentTarget).prop('disabled', true);
+                try {
+                    await toggleManualTestStatus(profile.siteUrl, profile.userId, t.testId);
+                    await renderCoursesList();
+                } catch (err) {
+                    console.warn(err);
+                } finally {
+                    $btn.prop('disabled', false);
+                }
+            });
 
             $row.on('click', () => openTestInMoodle(t.testId));
             $list.append($row);
@@ -591,16 +610,12 @@ $(async function () {
     $('#forceSyncBtn').on('click', async function () {
         const $btn = $(this).prop('disabled', true).text('Оновлення...');
         try {
-            const added = await pullFromServer(true);
-
             const profile = await getResolvedActiveProfile();
-            if (profile.userId) {
-                await pullProfileFromServer(profile.siteUrl, profile.userId, { force: true });
-            }
+            const added = await forceSyncAll(profile);
 
             await refreshUI(true);
             $('#syncStatus').html(
-                `Базу оновлено з сервера (завантажено записів: <b>${added ?? 0}</b>).`
+                `Кеш повністю оновлено з сервера (завантажено записів: <b>${added ?? 0}</b>).`
             );
         } catch (err) {
             $('#syncStatus').html(`<span style="color:#dc2626">Помилка: ${err.message}</span>`);

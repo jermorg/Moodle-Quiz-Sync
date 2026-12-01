@@ -51,8 +51,12 @@ async function setCachedPersonalTests(siteUrl, userId, completedTests) {
     if (!profileKey) return;
 
     const cleanMap = (completedTests && typeof completedTests === 'object') ? completedTests : {};
+    const data = await chrome.storage.local.get([PERSONAL_TESTS_KEY]);
+    const allProfiles = data[PERSONAL_TESTS_KEY] || {};
+
     await chrome.storage.local.set({
         [PERSONAL_TESTS_KEY]: {
+            ...allProfiles,
             [profileKey]: cleanMap
         }
     });
@@ -82,6 +86,30 @@ export async function clearSyncConfig() {
         COURSES_STORAGE_KEY,
         PERSONAL_TESTS_KEY
     ]);
+}
+
+export async function clearDataCache() {
+    await clearDatabase();
+    await chrome.storage.local.remove([
+        TESTS_STORAGE_KEY,
+        COURSES_STORAGE_KEY,
+        PERSONAL_TESTS_KEY
+    ]);
+
+    const config = await getSyncConfig();
+    if (config) {
+        await chrome.storage.local.set({
+            [SYNC_CONFIG_KEY]: { ...config, lastSync: 0 }
+        });
+    }
+
+    try {
+        for (const key of Object.keys(sessionStorage)) {
+            if (key.startsWith('mh_')) {
+                sessionStorage.removeItem(key);
+            }
+        }
+    } catch {}
 }
 
 export async function testServerConnection(serverUrl, token) {
@@ -155,6 +183,30 @@ export async function pullProfileFromServer(siteUrl, userId, { force = false } =
     return completedTests || {};
 }
 
+export async function forceSyncAll(profile = null) {
+    await clearDataCache();
+
+    const added = await pullFromServer(true);
+
+    let targetSiteUrl = profile?.siteUrl || null;
+    let targetUserId = profile?.userId || null;
+
+    if (!targetUserId) {
+        const storage = await chrome.storage.local.get([ACTIVE_PROFILE_KEY]);
+        const savedProfile = storage[ACTIVE_PROFILE_KEY];
+        if (savedProfile?.siteUrl && savedProfile?.userId) {
+            targetSiteUrl = savedProfile.siteUrl;
+            targetUserId = savedProfile.userId;
+        }
+    }
+
+    if (targetSiteUrl && targetUserId) {
+        await pullProfileFromServer(targetSiteUrl, targetUserId, { force: true });
+    }
+
+    return added;
+}
+
 export async function pushSingleTestResultToServer(siteUrl, userId, testId, scoreObj = null) {
     const config = await getSyncConfig();
     const profileKey = buildProfileKey(siteUrl, userId);
@@ -194,6 +246,52 @@ export async function pushSingleTestResultToServer(siteUrl, userId, testId, scor
     sessionStorage.setItem(`mh_profile_sync_${profileKey}`, String(Date.now()));
 
     return completedTests || {};
+}
+
+export async function toggleManualTestStatus(siteUrl, userId, testId) {
+    const config = await getSyncConfig();
+    const profileKey = buildProfileKey(siteUrl, userId);
+    if (!config?.serverUrl || !config?.token || !profileKey || !testId) {
+        return false;
+    }
+
+    const id = String(testId);
+    const cached = await getCachedPersonalTests(siteUrl, userId);
+    const willBeCompleted = !cached[id];
+
+    const optimisticMap = { ...cached };
+    if (willBeCompleted) {
+        optimisticMap[id] = { earned: null, max: null, manual: true, updatedAt: Date.now() };
+    } else {
+        delete optimisticMap[id];
+    }
+    await setCachedPersonalTests(siteUrl, userId, optimisticMap);
+
+    const payload = {
+        siteUrl,
+        userId: String(userId),
+        completedTests: willBeCompleted
+            ? { [id]: { earned: null, max: null, manual: true, updatedAt: Date.now() } }
+            : {},
+        removedTests: willBeCompleted ? [] : [id]
+    };
+
+    const res = await fetch(`${config.serverUrl}/api/profile/sync`, {
+        method: 'POST',
+        headers: buildHeaders(config.token, true),
+        body: JSON.stringify(payload)
+    });
+
+    if (!res.ok) {
+        await setCachedPersonalTests(siteUrl, userId, cached);
+        throw new Error(`Помилка синхронізації статусу: ${res.status}`);
+    }
+
+    const { completedTests } = await res.json();
+    await setCachedPersonalTests(siteUrl, userId, completedTests);
+    sessionStorage.setItem(`mh_profile_sync_${profileKey}`, String(Date.now()));
+
+    return willBeCompleted;
 }
 
 export async function pushMetaToServer({ courseId, courseName, tests }) {
