@@ -54,8 +54,19 @@ db.exec(`
         updated_at INTEGER
     );
 
+    CREATE TABLE IF NOT EXISTS user_progress (
+        site_url TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        test_id TEXT NOT NULL,
+        earned REAL,
+        max REAL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (site_url, user_id, test_id)
+    );
+
     CREATE INDEX IF NOT EXISTS idx_questions_updated_at ON questions(updated_at);
     CREATE INDEX IF NOT EXISTS idx_tests_meta_course_id ON tests_meta(course_id);
+    CREATE INDEX IF NOT EXISTS idx_user_progress_profile ON user_progress(site_url, user_id);
 
     CREATE VIEW IF NOT EXISTS v_courses_overview AS
     SELECT
@@ -98,6 +109,20 @@ db.exec(`
     FROM all_test_ids a
     LEFT JOIN q_stats qs ON qs.test_id = a.test_id
     LEFT JOIN tests_meta tm ON tm.test_id = a.test_id
+    LEFT JOIN courses c ON c.course_id = tm.course_id;
+
+    CREATE VIEW IF NOT EXISTS v_user_progress_overview AS
+    SELECT
+        up.site_url,
+        up.user_id,
+        up.test_id,
+        c.name AS course_name,
+        tm.name AS test_name,
+        up.earned,
+        up.max,
+        datetime(up.updated_at / 1000, 'unixepoch', 'localtime') AS updated_local
+    FROM user_progress up
+    LEFT JOIN tests_meta tm ON tm.test_id = up.test_id
     LEFT JOIN courses c ON c.course_id = tm.course_id;
 `);
 
@@ -160,6 +185,34 @@ const upsertTestMetaStmt = db.prepare(`
         updated_at = excluded.updated_at
 `);
 
+const upsertUserProgressStmt = db.prepare(`
+    INSERT INTO user_progress (site_url, user_id, test_id, earned, max, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(site_url, user_id, test_id) DO UPDATE SET
+        earned = CASE
+            WHEN excluded.earned IS NOT NULL AND (user_progress.earned IS NULL OR excluded.earned > user_progress.earned)
+            THEN excluded.earned
+            ELSE user_progress.earned
+        END,
+        max = CASE
+            WHEN excluded.earned IS NOT NULL AND (user_progress.earned IS NULL OR excluded.earned > user_progress.earned)
+            THEN COALESCE(excluded.max, user_progress.max)
+            ELSE COALESCE(user_progress.max, excluded.max)
+        END,
+        updated_at = MAX(user_progress.updated_at, excluded.updated_at)
+`);
+
+const deleteUserProgressStmt = db.prepare(`
+    DELETE FROM user_progress
+    WHERE site_url = ? AND user_id = ? AND test_id = ?
+`);
+
+const getUserProgressStmt = db.prepare(`
+    SELECT test_id, earned, max, updated_at
+    FROM user_progress
+    WHERE site_url = ? AND user_id = ?
+`);
+
 function normalizeLabel(str) {
     if (!str) return null;
     const cleaned = String(str)
@@ -168,6 +221,51 @@ function normalizeLabel(str) {
         .replace(/\s+/g, ' ')
         .trim();
     return cleaned || null;
+}
+
+function normalizeScoreValue(val) {
+    if (val === null || val === undefined || val === '') return null;
+    const num = Number(val);
+    return Number.isFinite(num) ? num : null;
+}
+
+function saveUserTestProgress(siteUrl, userId, testId, resultObj = null, fallbackTime = Date.now()) {
+    const cleanSite = siteUrl ? String(siteUrl).trim().replace(/\/+$/, '') : null;
+    const cleanUser = userId ? String(userId).trim() : null;
+    const cleanTest = testId ? String(testId).trim() : null;
+    if (!cleanSite || !cleanUser || !cleanTest) return;
+
+    const earned = normalizeScoreValue(resultObj?.earned);
+    const max = normalizeScoreValue(resultObj?.max);
+    const updatedAt = Number(resultObj?.updatedAt) || fallbackTime;
+
+    upsertUserProgressStmt.run(cleanSite, cleanUser, cleanTest, earned, max, updatedAt);
+}
+
+function removeUserTestProgress(siteUrl, userId, testId) {
+    const cleanSite = siteUrl ? String(siteUrl).trim().replace(/\/+$/, '') : null;
+    const cleanUser = userId ? String(userId).trim() : null;
+    const cleanTest = testId ? String(testId).trim() : null;
+    if (!cleanSite || !cleanUser || !cleanTest) return;
+
+    deleteUserProgressStmt.run(cleanSite, cleanUser, cleanTest);
+}
+
+function buildUserProgressMap(siteUrl, userId) {
+    const cleanSite = siteUrl ? String(siteUrl).trim().replace(/\/+$/, '') : null;
+    const cleanUser = userId ? String(userId).trim() : null;
+    if (!cleanSite || !cleanUser) return {};
+
+    const rows = getUserProgressStmt.all(cleanSite, cleanUser);
+    const completedTests = {};
+    for (const row of rows) {
+        completedTests[row.test_id] = {
+            earned: row.earned !== null ? Number(row.earned) : null,
+            max: row.max !== null ? Number(row.max) : null,
+            updatedAt: Number(row.updated_at) || Date.now()
+        };
+    }
+    return completedTests;
 }
 
 function saveMetadata({ courseId, courseName, tests }, now = Date.now()) {
@@ -279,7 +377,43 @@ app.get('/api/db', authMiddleware, (req, res) => {
     });
 });
 
-// Реєстрація структури курсу та списку його тестів зі сторінки курсу
+app.post('/api/profile/sync', authMiddleware, (req, res) => {
+    const siteUrl = req.body?.siteUrl ? String(req.body.siteUrl).trim().replace(/\/+$/, '') : null;
+    const userId = req.body?.userId ? String(req.body.userId).trim() : null;
+    const completedTests = req.body?.completedTests;
+    const removedTests = req.body?.removedTests;
+
+    if (!siteUrl || !userId) {
+        return res.status(400).json({ error: 'Missing siteUrl or userId' });
+    }
+
+    const now = Date.now();
+
+    db.exec('BEGIN TRANSACTION');
+    try {
+        if (Array.isArray(removedTests)) {
+            for (const testId of removedTests) {
+                removeUserTestProgress(siteUrl, userId, testId);
+            }
+        }
+        if (completedTests && typeof completedTests === 'object') {
+            for (const [testId, info] of Object.entries(completedTests)) {
+                if (!info || typeof info !== 'object') continue;
+                saveUserTestProgress(siteUrl, userId, testId, info, now);
+            }
+        }
+        db.exec('COMMIT');
+    } catch (err) {
+        db.exec('ROLLBACK');
+        return res.status(500).json({ error: err.message });
+    }
+
+    res.json({
+        status: 'ok',
+        completedTests: buildUserProgressMap(siteUrl, userId)
+    });
+});
+
 app.post('/api/meta', authMiddleware, (req, res) => {
     const { courseId, courseName, tests } = req.body || {};
 
@@ -309,21 +443,41 @@ app.post('/api/sync', authMiddleware, (req, res) => {
     const payloadTestName = req.body?.testName ? String(req.body.testName) : null;
     const payloadCourseId = req.body?.courseId ? String(req.body.courseId) : null;
     const payloadCourseName = req.body?.courseName ? String(req.body.courseName) : null;
+    const payloadSiteUrl = req.body?.siteUrl ? String(req.body.siteUrl).trim().replace(/\/+$/, '') : null;
+    const payloadUserId = req.body?.userId ? String(req.body.userId).trim() : null;
+    const payloadPersonalResult = req.body?.personalResult || null;
+
+    const now = Date.now();
 
     if (!incoming.length) {
-        if (payloadTestId || payloadCourseId) {
-            saveMetadata({
-                courseId: payloadCourseId,
-                courseName: payloadCourseName,
-                tests: payloadTestId ? [{ testId: payloadTestId, testName: payloadTestName }] : []
-            }, Date.now());
+        db.exec('BEGIN TRANSACTION');
+        try {
+            if (payloadTestId || payloadCourseId) {
+                saveMetadata({
+                    courseId: payloadCourseId,
+                    courseName: payloadCourseName,
+                    tests: payloadTestId ? [{ testId: payloadTestId, testName: payloadTestName }] : []
+                }, now);
+            }
+            if (payloadSiteUrl && payloadUserId && payloadTestId) {
+                saveUserTestProgress(payloadSiteUrl, payloadUserId, payloadTestId, payloadPersonalResult, now);
+            }
+            db.exec('COMMIT');
+        } catch (err) {
+            db.exec('ROLLBACK');
+            return res.status(500).json({ error: err.message });
         }
-        return res.json({
+
+        const response = {
             status: 'ok',
             merged: 0,
             tests: buildTestsMap(),
             courses: buildCoursesMap()
-        });
+        };
+        if (payloadSiteUrl && payloadUserId) {
+            response.completedTests = buildUserProgressMap(payloadSiteUrl, payloadUserId);
+        }
+        return res.json(response);
     }
 
     const selectStmt = db.prepare('SELECT * FROM questions WHERE key = ?');
@@ -339,7 +493,6 @@ app.post('/api/sync', authMiddleware, (req, res) => {
         INSERT OR IGNORE INTO test_questions (test_id, question_key) VALUES (?, ?)
     `);
 
-    const now = Date.now();
     let mergedCount = 0;
 
     db.exec('BEGIN TRANSACTION');
@@ -349,6 +502,10 @@ app.post('/api/sync', authMiddleware, (req, res) => {
             courseName: payloadCourseName,
             tests: payloadTestId ? [{ testId: payloadTestId, testName: payloadTestName }] : []
         }, now);
+
+        if (payloadSiteUrl && payloadUserId && payloadTestId) {
+            saveUserTestProgress(payloadSiteUrl, payloadUserId, payloadTestId, payloadPersonalResult, now);
+        }
 
         for (const item of incoming) {
             if (!item.key) continue;
@@ -404,13 +561,19 @@ app.post('/api/sync', authMiddleware, (req, res) => {
     }
 
     const totalRow = db.prepare('SELECT COUNT(*) as total FROM questions').get();
-    res.json({
+    const response = {
         status: 'ok',
         merged: mergedCount,
         total: totalRow.total,
         tests: buildTestsMap(),
         courses: buildCoursesMap()
-    });
+    };
+
+    if (payloadSiteUrl && payloadUserId) {
+        response.completedTests = buildUserProgressMap(payloadSiteUrl, payloadUserId);
+    }
+
+    res.json(response);
 });
 
 app.listen(PORT, () => {
