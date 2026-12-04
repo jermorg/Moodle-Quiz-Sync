@@ -9,8 +9,8 @@
     <a href="https://addons.mozilla.org/uk/firefox/addon/moodle-quiz-sync/" target="_blank">
       <img src="https://img.shields.io/amo/v/moodle-quiz-sync?label=Firefox%20Add-ons&color=FF7139&style=for-the-badge&logo=firefoxbrowser&logoColor=white" alt="Firefox Add-on">
     </a>
-    <a href="https://github.com/jermorg/Moodle-Quiz-Sync/releases/latest" target="_blank">
-      <img src="https://img.shields.io/github/v/release/jermorg/Moodle-Quiz-Sync?label=Chromium%20Release&color=0381fe&style=for-the-badge&logo=googlechrome&logoColor=white" alt="Latest Release">
+    <a href="https://chromewebstore.google.com/detail/pacodbifnnjpgdhlnlmpjmebcdfkfmej" target="_blank">
+      <img src="https://img.shields.io/chrome-web-store/v/pacodbifnnjpgdhlnlmpjmebcdfkfmej?label=Chrome%20Web%20Store&color=0381fe&style=for-the-badge&logo=googlechrome&logoColor=white" alt="Chrome Web Store">
     </a>
     <a href="https://github.com/jermorg/Moodle-Quiz-Sync/tree/server" target="_blank">
       <img src="https://img.shields.io/badge/Self--Hosted-Docker%20%2F%20Node.js-2496ed?style=for-the-badge&logo=docker&logoColor=white" alt="Server Branch">
