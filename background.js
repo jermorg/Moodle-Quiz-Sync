@@ -577,18 +577,18 @@
 
         if (matchesShortcut(e, customShortcuts.hints)) {
             e.preventDefault();
-            await toggleStorageFlag(
-                'hintsEnabled',
-                'Підказки: увімкнено',
-                'Підказки: вимкнено'
-            );
+            // await toggleStorageFlag(
+            //     'hintsEnabled',
+            //     'Підказки: увімкнено',
+            //     'Підказки: вимкнено'
+            // );
         } else if (matchesShortcut(e, customShortcuts.passedTests)) {
             e.preventDefault();
-            await toggleStorageFlag(
-                'showPassedTests',
-                'Пройдені тести: показано',
-                'Пройдені тести: приховано'
-            );
+            // await toggleStorageFlag(
+            //     'showPassedTests',
+            //     'Пройдені тести: показано',
+            //     'Пройдені тести: приховано'
+            // );
         }
     });
 
