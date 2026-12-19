@@ -560,11 +560,10 @@
         }
     }
 
-    async function toggleStorageFlag(key, enabledText, disabledText) {
+    async function toggleStorageFlag(key) {
         const current = await chrome.storage.local.get({ [key]: true });
         const nextValue = !current[key];
         await chrome.storage.local.set({ [key]: nextValue });
-        showToast(nextValue ? enabledText : disabledText);
     }
 
     document.addEventListener('keydown', async (e) => {
@@ -577,18 +576,14 @@
 
         if (matchesShortcut(e, customShortcuts.hints)) {
             e.preventDefault();
-            // await toggleStorageFlag(
-            //     'hintsEnabled',
-            //     'Підказки: увімкнено',
-            //     'Підказки: вимкнено'
-            // );
+            await toggleStorageFlag(
+                'hintsEnabled'
+            );
         } else if (matchesShortcut(e, customShortcuts.passedTests)) {
             e.preventDefault();
-            // await toggleStorageFlag(
-            //     'showPassedTests',
-            //     'Пройдені тести: показано',
-            //     'Пройдені тести: приховано'
-            // );
+            await toggleStorageFlag(
+                'showPassedTests'
+            );
         }
     });
 
