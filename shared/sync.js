@@ -136,6 +136,15 @@ export async function pullFromServer(forceFull = false) {
     if (!res.ok) throw new Error(`Помилка завантаження: ${res.status}`);
     const { serverTime, items, tests, courses } = await res.json();
 
+    const latestConfig = await getSyncConfig();
+    if (
+        !latestConfig ||
+        latestConfig.serverUrl !== config.serverUrl ||
+        latestConfig.token !== config.token
+    ) {
+        return null;
+    }
+
     const safeItems = Array.isArray(items) ? items : [];
     if (forceFull) {
         await replaceDatabase(safeItems);
@@ -144,7 +153,7 @@ export async function pullFromServer(forceFull = false) {
     }
 
     const storageUpdate = {
-        [SYNC_CONFIG_KEY]: { ...config, lastSync: serverTime },
+        [SYNC_CONFIG_KEY]: { ...latestConfig, lastSync: serverTime },
         [TESTS_STORAGE_KEY]: (tests && typeof tests === 'object') ? tests : {},
         [COURSES_STORAGE_KEY]: (courses && typeof courses === 'object') ? courses : {}
     };

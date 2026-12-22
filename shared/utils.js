@@ -62,7 +62,7 @@ function stripOuterQuotes(str) {
 }
 
 export const clean = (str) => String(str ?? '')
-    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/[\u00AD\u200B-\u200D\uFEFF]/g, '')
     .replace(/\u00A0/g, ' ')
     .replace(/[’‘`ʼ]/g, "'")
     .replace(/\s+/g, ' ')
@@ -93,10 +93,10 @@ export const makeHash = (str) => {
 };
 
 export function buildQuestionFingerprint(questionText, media = [], answers = []) {
-    const qText = clean(questionText);
-    const mediaPart = Array.isArray(media) ? media.join(',') : '';
+    const qText = normalizeForCompare(questionText);
+    const mediaPart = Array.isArray(media) ? [...media].sort().join(',') : '';
     const optionsPart = Array.isArray(answers)
-        ? answers.map(clean).sort().join('|')
+        ? answers.map(normalizeForCompare).sort().join('|')
         : '';
     return makeHash(`${qText}::${mediaPart}::${optionsPart}`);
 }
@@ -225,7 +225,7 @@ export function extractMatchingAnswersFromText(rawText, options, { qType = null 
 
     if (qType === 'truefalse') return [];
 
-    // 2. Жадібний пошук від найдовших варіантів (безпечно для варіантів із комами на кшталт [1, 2, 5, 4])
+    // 2. Жадібний пошук від найдовших варіантів (безпечно для варіантів із комами та крапкою в кінці)
     const uniqueByNorm = new Map();
     for (const opt of options) {
         const norm = normalizeForCompare(opt);
@@ -235,7 +235,7 @@ export function extractMatchingAnswersFromText(rawText, options, { qType = null 
     }
 
     const sortedNorms = Array.from(uniqueByNorm.keys()).sort((a, b) => b.length - a.length);
-    let remaining = normalizeForCompare(stripTrailingPeriod(cleaned));
+    let remaining = normalizeForCompare(cleaned);
     const matchedNorms = new Set();
 
     for (const normOpt of sortedNorms) {
@@ -252,8 +252,8 @@ export function extractMatchingAnswersFromText(rawText, options, { qType = null 
     if (!matchedNorms.size) return [];
 
     const residual = remaining
+        .replace(/(?:^|[\s,;:|•·'"«»„“”])(?:та|і|й|and|or|и)(?=$|[\s,;:|•·'"«»„“”])/gi, ' ')
         .replace(/[\s,;:.|•·'"«»„“”]+/g, ' ')
-        .replace(/\b(?:та|і|й|and|or|и)\b/gi, ' ')
         .trim();
 
     if (residual !== '') return [];
@@ -387,6 +387,12 @@ export function extractCleanText($el, { stripPrefix = false } = {}) {
     return stripPrefix ? stripOptionPrefix(text) : text;
 }
 
+export function extractMatchRowLabel($cell) {
+    const text = extractCleanText($cell);
+    const media = extractMediaSignatures($cell);
+    return [text, ...media.map((m) => `[img:${m}]`)].filter(Boolean).join(' ');
+}
+
 function getDdwtosSlotNodes(container) {
     const drops = Array.from(container.querySelectorAll('span.drop')).filter(
         (el) => !el.classList.contains('draghome') && !el.closest('.answercontainer')
@@ -445,7 +451,8 @@ export function extractOptionData(rowEl) {
         el.querySelector('label') ||
         el;
 
-    const rawText = extractCleanText(textEl, { stripPrefix: true });
+    const hasAnswerNumber = Boolean(el.querySelector('.answernumber'));
+    const rawText = extractCleanText(textEl, { stripPrefix: !hasAnswerNumber });
 
     let ansMedia = extractMediaSignatures(textEl);
     if (!ansMedia.length && textEl !== el) {
@@ -493,7 +500,12 @@ export function extractCorrectnessFromElement(targetEl) {
     for (const icon of iconNodes) {
         const cls = icon.className?.toString?.() || '';
         const src = (icon.getAttribute('src') || '').toLowerCase();
-        const title = (icon.getAttribute('title') || icon.getAttribute('alt') || '').toLowerCase();
+        const title = (
+            icon.getAttribute('title') ||
+            icon.getAttribute('alt') ||
+            icon.getAttribute('aria-label') ||
+            ''
+        ).toLowerCase();
 
         if (
             src.includes('grade_partiallycorrect') ||
@@ -503,14 +515,14 @@ export function extractCorrectnessFromElement(targetEl) {
         }
         if (
             src.includes('grade_incorrect') ||
-            /\b(?:incorrect|fa-times|fa-remove|fa-close)\b/.test(cls) ||
+            /\b(?:incorrect|fa-times|fa-remove|fa-close|fa-xmark|fa-circle-xmark)\b/.test(cls) ||
             /неправильн|incorrect/.test(title)
         ) {
             return 'wrong';
         }
         if (
             src.includes('grade_correct') ||
-            /\b(?:correct|fa-check)\b/.test(cls) ||
+            /\b(?:correct|fa-check|fa-circle-check)\b/.test(cls) ||
             (/правильн|correct/.test(title) && !/неправильн|incorrect/.test(title))
         ) {
             return 'correct';
@@ -562,10 +574,10 @@ export const extractQuestionId = ($block) => {
         if (idMatch) return idMatch[1];
     }
 
-    const mediaNodes = blockEl.querySelectorAll('.qtext img, .answer img, .qtext source, .answer source');
+    const mediaNodes = blockEl.querySelectorAll('.qtext img, .qtext source');
     for (const node of mediaNodes) {
         const urlMatch = (node.getAttribute('src') || '').match(
-            /\/(?:questiontext|answer|subquestion)\/\d+\/\d+\/(\d+)\//
+            /\/questiontext\/\d+\/\d+\/(\d+)\//
         );
         if (urlMatch) return urlMatch[1];
     }

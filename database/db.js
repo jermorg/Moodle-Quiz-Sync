@@ -25,7 +25,7 @@ export async function clearDatabase() {
 
 function makeQuestionMediaKey(questionText, media = []) {
     const normQ = normalizeForCompare(questionText);
-    const mediaPart = Array.isArray(media) ? media.join(',') : '';
+    const mediaPart = Array.isArray(media) ? [...media].sort().join(',') : '';
     return `${normQ}::${mediaPart}`;
 }
 

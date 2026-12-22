@@ -12,6 +12,7 @@ import {
     extractCorrectnessFromElement,
     extractMediaSignatures,
     extractCleanText,
+    extractMatchRowLabel,
     extractQuestionId,
     extractQuestionTextAndMedia,
     extractOptionData
@@ -68,22 +69,21 @@ function determineQuestionState($block) {
         isPartialScore ||
         /частково|partially correct|частично/.test(feedbackText);
 
-    const isCorrect =
-        !isPartial && (
-            $block.hasClass('correct') ||
-            isFullScore ||
-            (!/неправильн|incorrect|неверн/.test(feedbackText) && /правильн|correct|верн/.test(feedbackText))
-        );
+    if (isPartial) {
+        return { isCorrect: false, isWrong: false, isPartial: true };
+    }
 
-    const isWrong =
-        !isPartial &&
-        !isCorrect && (
-            $block.hasClass('incorrect') ||
-            isZeroScore ||
-            /неправильн|incorrect|неверн/.test(feedbackText)
-        );
+    if ($block.hasClass('correct') || isFullScore) {
+        return { isCorrect: true, isWrong: false, isPartial: false };
+    }
 
-    return { isCorrect, isWrong, isPartial };
+    if ($block.hasClass('incorrect') || isZeroScore) {
+        return { isCorrect: false, isWrong: true, isPartial: false };
+    }
+
+    const fbWrong = /неправильн|incorrect|неверн/.test(feedbackText);
+    const fbCorrect = !fbWrong && /правильн|correct|верн/.test(feedbackText);
+    return { isCorrect: fbCorrect, isWrong: fbWrong, isPartial: false };
 }
 
 function parseSlotRightAnswersFromTemplate(questionText, rawRight, slotOptionsList) {
@@ -136,11 +136,12 @@ function parseSlotRightAnswersFromTemplate(questionText, rawRight, slotOptionsLi
             for (let i = 0; i < parts.length; i++) {
                 const seg = clean(parts[i]);
                 if (seg) {
-                    pattern += escapeRegex(seg).replace(/\s+/g, '\\s+');
+                    pattern += escapeRegex(seg)
+                        .replace(/[\u2013\u2014\u2212-]/g, '[\\u2013\\u2014\\u2212-]')
+                        .replace(/\s+/g, '\\s+');
                 }
                 if (i < slotOptionsList.length) {
-                    const quantifier = i === parts.length - 1 ? '(.+)' : '(.+?)';
-                    pattern += `\\s*${quantifier}\\s*`;
+                    pattern += '\\s*(.+?)\\s*';
                 }
             }
             pattern += '\\.?$';
@@ -173,28 +174,41 @@ function parseMatchRightAnswers(rawRight, matchRows) {
 
     const rowLabels = matchRows.map((r) => r.rowLabel);
     const rowByLabel = new Map(matchRows.map((r) => [r.rowLabel, r]));
-    const parsed = [];
+    const text = clean(stripTrailingPeriod(rawRight));
 
-    // Спроба розрізати рядок по позиціях відомих sub-questions
-    const normRight = normalizeForCompare(stripTrailingPeriod(rawRight));
-    const foundPositions = [];
+    const sortedRows = [...rowLabels].sort((a, b) => b.length - a.length);
+    const hits = [];
+    const occupied = [];
+    const overlaps = (s, e) => occupied.some(([os, oe]) => s < oe && e > os);
+    const arrowRe = /^\s*(?:→|->)\s*/;
+    const isValidBoundary = (ch) => !ch || /[\s,;:.\(\)'"«»„“”]/.test(ch);
 
-    for (const rowLabel of rowLabels) {
-        const normLabel = normalizeForCompare(rowLabel);
-        if (!normLabel) continue;
-        const idx = normRight.indexOf(normLabel);
-        if (idx !== -1) {
-            foundPositions.push({ rowLabel, start: idx });
+    for (const rowLabel of sortedRows) {
+        if (!rowLabel) continue;
+        const escaped = escapeRegex(rowLabel)
+            .replace(/[\u2013\u2014\u2212-]/g, '[\\u2013\\u2014\\u2212-]')
+            .replace(/\s+/g, '\\s+');
+        const re = new RegExp(escaped, 'gi');
+        let m;
+        while ((m = re.exec(text)) !== null) {
+            const start = m.index;
+            const end = start + m[0].length;
+            const prevCh = start > 0 ? text[start - 1] : '';
+            if (isValidBoundary(prevCh) && arrowRe.test(text.slice(end)) && !overlaps(start, end)) {
+                hits.push({ rowLabel, start });
+                occupied.push([start, end]);
+                break;
+            }
         }
     }
 
-    if (foundPositions.length === matchRows.length) {
-        foundPositions.sort((a, b) => a.start - b.start);
-        const rawCleaned = stripTrailingPeriod(rawRight);
-        for (let i = 0; i < foundPositions.length; i++) {
-            const start = foundPositions[i].start;
-            const end = i + 1 < foundPositions.length ? foundPositions[i + 1].start : rawCleaned.length;
-            const segment = rawCleaned.slice(start, end).replace(/[,;\s]+$/, '').trim();
+    const parsed = [];
+    if (hits.length > 0) {
+        hits.sort((a, b) => a.start - b.start);
+        for (let i = 0; i < hits.length; i++) {
+            const start = hits[i].start;
+            const end = i + 1 < hits.length ? hits[i + 1].start : text.length;
+            const segment = text.slice(start, end).replace(/[,;\s]+$/, '').trim();
             const pair = matchPairToRow(segment, rowLabels);
             if (!pair) continue;
 
@@ -208,8 +222,7 @@ function parseMatchRightAnswers(rawRight, matchRows) {
     }
 
     // Fallback: просте розбиття за комою/крапкою з комою
-    const chunks = stripTrailingPeriod(rawRight).split(/\s*[;,]\s*/).filter(Boolean);
-    for (const chunk of chunks) {
+    for (const chunk of text.split(/\s*[;,]\s*/).filter(Boolean)) {
         const pair = matchPairToRow(chunk, rowLabels);
         if (!pair) continue;
         const rowInfo = rowByLabel.get(pair.rowLabel);
@@ -391,7 +404,7 @@ export function universalMoodleParser() {
                 const $sel = $tr.find('select').first();
                 if (!$sel.length) return;
 
-                const rowLabel = extractCleanText($tr.find('td.text').first());
+                const rowLabel = extractMatchRowLabel($tr.find('td.text').first());
                 if (!rowLabel) return;
 
                 const opts = [];
@@ -429,7 +442,6 @@ export function universalMoodleParser() {
         if (qType === 'ddwtos') {
             const seenChoices = new Set();
             $block.find('.answercontainer .draghome').each((_, chipEl) => {
-                if (chipEl.classList.contains('placed')) return;
                 const txt = extractCleanText(chipEl);
                 if (txt && !seenChoices.has(normalizeForCompare(txt))) {
                     seenChoices.add(normalizeForCompare(txt));
@@ -438,7 +450,9 @@ export function universalMoodleParser() {
                 }
             });
 
-            const dropNodes = $block.find('.qtext span.drop').filter((_, el) => !el.classList.contains('draghome'));
+            const dropNodes = $block.find('.qtext span.drop').filter(
+                (_, el) => !el.classList.contains('draghome') && !el.closest('.answercontainer')
+            );
             ddSlotCount = dropNodes.length;
 
             dropNodes.each((idx, dropEl) => {
@@ -474,11 +488,21 @@ export function universalMoodleParser() {
         for (const rc of rowCorrects) uniquePush(correctAnswers, rc, qType);
         for (const rw of rowWrongs) uniquePush(wrongAnswers, rw, qType);
 
+        const canInferAllWrong =
+            isSingleChoice ||
+            qType === 'shortanswer' ||
+            qType === 'numerical' ||
+            (selectedAnswers.length === 1 && (
+                (qType === 'gapselect' && gapSlots.length === 1) ||
+                (qType === 'match' && matchRows.length === 1) ||
+                (qType === 'ddwtos' && ddSlotCount === 1)
+            ));
+
         if (isCorrect && selectedAnswers.length) {
             for (const sa of selectedAnswers) {
                 uniquePush(correctAnswers, sa, qType);
             }
-        } else if (isWrong && selectedAnswers.length && !rowCorrects.length) {
+        } else if (isWrong && canInferAllWrong && selectedAnswers.length && !rowCorrects.length) {
             for (const sa of selectedAnswers) {
                 uniquePush(wrongAnswers, sa, qType);
             }
