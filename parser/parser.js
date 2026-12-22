@@ -1,9 +1,295 @@
 import {
     clean,
-    makeHash,
+    normalizeForCompare,
+    stripTrailingPeriod,
+    stripRightAnswerPrefix,
+    buildQuestionFingerprint,
+    detectTrueFalseCanonical,
+    answersMatch,
+    findMatchingOption,
+    extractMatchingAnswersFromText,
+    matchPairToRow,
+    extractCorrectnessFromElement,
+    extractMediaSignatures,
+    extractCleanText,
     extractQuestionId,
-    extractMediaSignatures
+    extractQuestionTextAndMedia,
+    extractOptionData
 } from '../shared/utils.js';
+
+const KNOWN_TYPES = [
+    'multichoice',
+    'truefalse',
+    'shortanswer',
+    'numerical',
+    'match',
+    'gapselect',
+    'ddwtos'
+];
+
+function uniquePush(list, value, qType = null) {
+    const cleaned = clean(value);
+    if (!cleaned) return false;
+    if (list.some((existing) => answersMatch(existing, cleaned, { qType }))) {
+        return false;
+    }
+    list.push(cleaned);
+    return true;
+}
+
+function escapeRegex(str) {
+    return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function parseQuestionGrade($block) {
+    const gradeText = clean($block.find('.grade').text());
+    const match = gradeText.match(/([\d,.]+)\s*(?:з|із|из|\/|out of|of)\s*([\d,.]+)/i);
+    if (!match) return { earned: null, max: null };
+
+    const earned = parseFloat(match[1].replace(',', '.'));
+    const max = parseFloat(match[2].replace(',', '.'));
+    if (Number.isNaN(earned) || Number.isNaN(max) || max <= 0) {
+        return { earned: null, max: null };
+    }
+    return { earned, max };
+}
+
+function determineQuestionState($block) {
+    const feedbackText = normalizeForCompare($block.find('.specificfeedback').text());
+    const { earned, max } = parseQuestionGrade($block);
+
+    const hasScore = earned !== null && max !== null && max > 0;
+    const isFullScore = hasScore && earned >= max - 1e-9;
+    const isZeroScore = hasScore && earned <= 1e-9;
+    const isPartialScore = hasScore && earned > 1e-9 && earned < max - 1e-9;
+
+    const isPartial =
+        $block.hasClass('partiallycorrect') ||
+        isPartialScore ||
+        /частково|partially correct|частично/.test(feedbackText);
+
+    const isCorrect =
+        !isPartial && (
+            $block.hasClass('correct') ||
+            isFullScore ||
+            (!/неправильн|incorrect|неверн/.test(feedbackText) && /правильн|correct|верн/.test(feedbackText))
+        );
+
+    const isWrong =
+        !isPartial &&
+        !isCorrect && (
+            $block.hasClass('incorrect') ||
+            isZeroScore ||
+            /неправильн|incorrect|неверн/.test(feedbackText)
+        );
+
+    return { isCorrect, isWrong, isPartial };
+}
+
+function parseSlotRightAnswersFromTemplate(questionText, rawRight, slotOptionsList) {
+    if (!rawRight || !Array.isArray(slotOptionsList) || !slotOptionsList.length) {
+        return [];
+    }
+
+    // 1. Формат із квадратними дужками: "Сонце встає на [сході] і сідає на [заході]."
+    const bracketMatches = [];
+    const bracketRe = /\[([^\]]+)\]/g;
+    let m;
+    while ((m = bracketRe.exec(rawRight)) !== null) {
+        bracketMatches.push(clean(m[1]));
+    }
+
+    if (bracketMatches.length === slotOptionsList.length) {
+        const matched = [];
+        let allValid = true;
+        for (let i = 0; i < slotOptionsList.length; i++) {
+            const optMatch = findMatchingOption(bracketMatches[i], slotOptionsList[i].options);
+            if (!optMatch) {
+                allValid = false;
+                break;
+            }
+            matched.push(`[${slotOptionsList[i].slotNum}] ${optMatch}`);
+        }
+        if (allValid) return matched;
+    }
+
+    // 2. Шаблонне зіставлення без дужок (з обмеженням на розмір для безпеки regex)
+    if (questionText && slotOptionsList.length <= 10 && rawRight.length <= 2000) {
+        const parts = [];
+        let remainingQ = questionText;
+        let validTemplate = true;
+
+        for (let i = 0; i < slotOptionsList.length; i++) {
+            const marker = `[${slotOptionsList[i].slotNum}]`;
+            const idx = remainingQ.indexOf(marker);
+            if (idx === -1) {
+                validTemplate = false;
+                break;
+            }
+            parts.push(remainingQ.slice(0, idx));
+            remainingQ = remainingQ.slice(idx + marker.length);
+        }
+        parts.push(remainingQ);
+
+        if (validTemplate) {
+            let pattern = '^';
+            for (let i = 0; i < parts.length; i++) {
+                const seg = clean(parts[i]);
+                if (seg) {
+                    pattern += escapeRegex(seg).replace(/\s+/g, '\\s+');
+                }
+                if (i < slotOptionsList.length) {
+                    const quantifier = i === parts.length - 1 ? '(.+)' : '(.+?)';
+                    pattern += `\\s*${quantifier}\\s*`;
+                }
+            }
+            pattern += '\\.?$';
+
+            try {
+                const re = new RegExp(pattern, 'i');
+                const cap = clean(rawRight).match(re);
+                if (cap && cap.length === slotOptionsList.length + 1) {
+                    const matched = [];
+                    let allValid = true;
+                    for (let i = 0; i < slotOptionsList.length; i++) {
+                        const optMatch = findMatchingOption(cap[i + 1], slotOptionsList[i].options);
+                        if (!optMatch) {
+                            allValid = false;
+                            break;
+                        }
+                        matched.push(`[${slotOptionsList[i].slotNum}] ${optMatch}`);
+                    }
+                    if (allValid) return matched;
+                }
+            } catch {}
+        }
+    }
+
+    return [];
+}
+
+function parseMatchRightAnswers(rawRight, matchRows) {
+    if (!rawRight || !Array.isArray(matchRows) || !matchRows.length) return [];
+
+    const rowLabels = matchRows.map((r) => r.rowLabel);
+    const rowByLabel = new Map(matchRows.map((r) => [r.rowLabel, r]));
+    const parsed = [];
+
+    // Спроба розрізати рядок по позиціях відомих sub-questions
+    const normRight = normalizeForCompare(stripTrailingPeriod(rawRight));
+    const foundPositions = [];
+
+    for (const rowLabel of rowLabels) {
+        const normLabel = normalizeForCompare(rowLabel);
+        if (!normLabel) continue;
+        const idx = normRight.indexOf(normLabel);
+        if (idx !== -1) {
+            foundPositions.push({ rowLabel, start: idx });
+        }
+    }
+
+    if (foundPositions.length === matchRows.length) {
+        foundPositions.sort((a, b) => a.start - b.start);
+        const rawCleaned = stripTrailingPeriod(rawRight);
+        for (let i = 0; i < foundPositions.length; i++) {
+            const start = foundPositions[i].start;
+            const end = i + 1 < foundPositions.length ? foundPositions[i + 1].start : rawCleaned.length;
+            const segment = rawCleaned.slice(start, end).replace(/[,;\s]+$/, '').trim();
+            const pair = matchPairToRow(segment, rowLabels);
+            if (!pair) continue;
+
+            const rowInfo = rowByLabel.get(pair.rowLabel);
+            const matchedOpt = rowInfo ? findMatchingOption(pair.answerText, rowInfo.options) : null;
+            if (matchedOpt) {
+                parsed.push(`${pair.rowLabel} -> ${matchedOpt}`);
+            }
+        }
+        if (parsed.length > 0) return parsed;
+    }
+
+    // Fallback: просте розбиття за комою/крапкою з комою
+    const chunks = stripTrailingPeriod(rawRight).split(/\s*[;,]\s*/).filter(Boolean);
+    for (const chunk of chunks) {
+        const pair = matchPairToRow(chunk, rowLabels);
+        if (!pair) continue;
+        const rowInfo = rowByLabel.get(pair.rowLabel);
+        const matchedOpt = rowInfo ? findMatchingOption(pair.answerText, rowInfo.options) : null;
+        if (matchedOpt) {
+            parsed.push(`${pair.rowLabel} -> ${matchedOpt}`);
+        }
+    }
+
+    return parsed;
+}
+
+function parseRightAnswerBlock($rightEl, ctx) {
+    if (!$rightEl.length) return [];
+
+    const rightMedia = extractMediaSignatures($rightEl);
+    const rawText = stripRightAnswerPrefix(extractCleanText($rightEl));
+    const combinedRight = [rawText, ...rightMedia.map((m) => `[img:${m}]`)]
+        .filter(Boolean)
+        .join(' ');
+
+    if (!combinedRight) return [];
+
+    const { qType, answers, questionText, gapSlots, matchRows, dragChoices, isSingleChoice } = ctx;
+
+    if (qType === 'truefalse') {
+        const matched = findMatchingOption(rawText, answers, { qType: 'truefalse' });
+        if (matched) return [matched];
+
+        const canonical = detectTrueFalseCanonical(rawText);
+        if (canonical) {
+            const byCanonical = answers.find((a) => detectTrueFalseCanonical(a) === canonical);
+            if (byCanonical) return [byCanonical];
+        }
+        return [stripTrailingPeriod(rawText)];
+    }
+
+    if (qType === 'multichoice') {
+        if (answers.length) {
+            const matched = extractMatchingAnswersFromText(combinedRight, answers, { qType });
+            if (matched.length) return matched;
+        }
+        return [isSingleChoice ? stripTrailingPeriod(combinedRight) : combinedRight];
+    }
+
+    if (qType === 'gapselect') {
+        const parsedSlots = parseSlotRightAnswersFromTemplate(questionText, rawText, gapSlots);
+        if (parsedSlots.length) return parsedSlots;
+        return [combinedRight];
+    }
+
+    if (qType === 'match') {
+        const parsedPairs = parseMatchRightAnswers(rawText, matchRows);
+        if (parsedPairs.length) return parsedPairs;
+        return [combinedRight];
+    }
+
+    if (qType === 'ddwtos') {
+        const ddSlots = dragChoices.length
+            ? Array.from({ length: ctx.ddSlotCount }, (_, idx) => ({
+                slotNum: idx + 1,
+                options: dragChoices
+            }))
+            : [];
+        const parsedDd = parseSlotRightAnswersFromTemplate(questionText, rawText, ddSlots);
+        if (parsedDd.length) return parsedDd;
+        return [combinedRight];
+    }
+
+    if (qType === 'shortanswer' || qType === 'numerical') {
+        return [stripTrailingPeriod(combinedRight)];
+    }
+
+    // unknown або кастомний тип плагіна
+    if (answers.length) {
+        const matched = extractMatchingAnswersFromText(combinedRight, answers, { qType });
+        if (matched.length) return matched;
+    }
+    return [combinedRight];
+}
 
 export function universalMoodleParser() {
     const $ = window.jQuery;
@@ -11,115 +297,226 @@ export function universalMoodleParser() {
 
     $('.que').each((_, blockEl) => {
         const $block = $(blockEl);
-        const $qtext = $block.find('.qtext');
-        const qMedia = extractMediaSignatures($qtext);
+        if ($block.hasClass('informationitem')) return;
 
         const qid = extractQuestionId($block);
-        const knownTypes = ['multichoice', 'truefalse', 'shortanswer', 'numerical', 'match', 'gapselect', 'ddwtos'];
-        const qType = knownTypes.find(t => $block.hasClass(t)) || 'unknown';
-
-        let questionText = '';
-        if (qType === 'gapselect') {
-            const $qtextClone = $qtext.clone();
-            $qtextClone.find('span.control').each((idx, el) => {
-                $(el).replaceWith(` [${idx + 1}] `);
-            });
-            questionText = clean($qtextClone.text());
-        } else {
-            questionText = clean($qtext.text());
-        }
+        const qType = KNOWN_TYPES.find((t) => $block.hasClass(t)) || 'unknown';
+        const { questionText, qMedia } = extractQuestionTextAndMedia($block, qType);
 
         if (!questionText && !qMedia.length) return;
 
         const answers = [];
         const selectedAnswers = [];
+        const rowCorrects = [];
+        const rowWrongs = [];
+        const gapSlots = [];
+        const matchRows = [];
+        const dragChoices = [];
+        let ddSlotCount = 0;
+        let isSingleChoice = false;
 
-        $block.find('.answer > div, .answer tr').each((_, rowEl) => {
-            const $row = $(rowEl);
-            const $input = $row.find('input[type="radio"], input[type="checkbox"]');
-            if (!$input.length) return;
+        // 1. Radio / Checkbox (multichoice, truefalse, кастомні типи)
+        if (qType !== 'gapselect' && qType !== 'match' && qType !== 'ddwtos') {
+            const inputTypes = [];
+            $block.find('.answer > div, .answer tr').each((_, rowEl) => {
+                const opt = extractOptionData(rowEl);
+                if (!opt || !opt.fullOption) return;
 
-            const $textEl = $row.find('.flex-fill').length
-                ? $row.find('.flex-fill')
-                : ($row.find('label').length ? $row.find('label') : $row);
+                inputTypes.push(opt.inputType);
+                answers.push(opt.fullOption);
 
-            const rawText = clean($textEl.text()).replace(/^([0-9]+|[a-zа-яіїєґ])[.)]\s*/i, '');
-            const ansMedia = extractMediaSignatures($row);
-            const fullOption = [rawText, ...ansMedia.map(m => `[img:${m}]`)].filter(Boolean).join(' ');
+                if (opt.isChecked) {
+                    selectedAnswers.push(opt.fullOption);
+                }
 
-            if (fullOption) {
-                answers.push(fullOption);
-                if ($input.is(':checked')) selectedAnswers.push(fullOption);
+                const rowState = extractCorrectnessFromElement(rowEl);
+                if (rowState === 'correct') {
+                    uniquePush(rowCorrects, opt.fullOption, qType);
+                } else if (rowState === 'wrong' && opt.isChecked) {
+                    uniquePush(rowWrongs, opt.fullOption, qType);
+                }
+            });
+
+            if (inputTypes.length > 0 && inputTypes.every((t) => t === 'radio')) {
+                isSingleChoice = true;
             }
-        });
+        }
 
-        if (!answers.length && qType !== 'gapselect') {
-            const textVal = clean($block.find('.answer input[type="text"]').val());
+        // 2. Текстові та числові поля (shortanswer, numerical)
+        if (!answers.length && qType !== 'gapselect' && qType !== 'match' && qType !== 'ddwtos') {
+            const $textInput = $block.find('.answer input[type="text"], .answer input[type="number"]').first();
+            const textVal = clean($textInput.val());
             if (textVal) selectedAnswers.push(textVal);
         }
 
-        const $selects = qType === 'gapselect' ? $qtext.find('select') : $block.find('.answer select');
-        $selects.each((idx, selEl) => {
-            const $sel = $(selEl);
-            const slotNum = idx + 1;
-            const rowLabel = clean($sel.closest('tr').find('td.text').text());
-            const chosenVal = $sel.val();
-            const chosenText = clean($sel.find('option:selected').text());
+        // 3. gapselect (випадаючі списки в тексті)
+        if (qType === 'gapselect') {
+            $block.find('.qtext select').each((idx, selEl) => {
+                const $sel = $(selEl);
+                const slotNum = idx + 1;
+                const slotOpts = [];
 
-            if (qType === 'gapselect') {
                 $sel.find('option').each((_, optEl) => {
                     const val = $(optEl).attr('value');
                     const txt = clean($(optEl).text());
                     if (val && val !== '0' && txt) {
+                        slotOpts.push(txt);
                         answers.push(`[${slotNum}] ${txt}`);
                     }
                 });
-            }
 
-            if (chosenText && chosenVal !== '0' && chosenVal !== '') {
-                if (qType === 'gapselect') {
-                    selectedAnswers.push(`[${slotNum}] ${chosenText}`);
-                } else {
-                    selectedAnswers.push(rowLabel ? `${rowLabel} -> ${chosenText}` : chosenText);
+                gapSlots.push({ slotNum, options: slotOpts });
+
+                const chosenVal = $sel.val();
+                const chosenText = clean($sel.find('option:selected').text());
+                if (chosenText && chosenVal && chosenVal !== '0') {
+                    const slotAnswer = `[${slotNum}] ${chosenText}`;
+                    selectedAnswers.push(slotAnswer);
+
+                    const controlEl = selEl.closest('span.control') || selEl;
+                    const slotState = extractCorrectnessFromElement(controlEl);
+                    if (slotState === 'correct') {
+                        uniquePush(rowCorrects, slotAnswer, qType);
+                    } else if (slotState === 'wrong') {
+                        uniquePush(rowWrongs, slotAnswer, qType);
+                    }
                 }
-            }
-        });
+            });
+        }
 
-        let correctAnswers = [];
+        // 4. match (відповідності)
+        if (qType === 'match') {
+            $block.find('.answer tr').each((_, trEl) => {
+                const $tr = $(trEl);
+                const $sel = $tr.find('select').first();
+                if (!$sel.length) return;
+
+                const rowLabel = extractCleanText($tr.find('td.text').first());
+                if (!rowLabel) return;
+
+                const opts = [];
+                $sel.find('option').each((_, optEl) => {
+                    const val = $(optEl).attr('value');
+                    const txt = clean($(optEl).text());
+                    if (val && val !== '0' && txt) {
+                        opts.push(txt);
+                    }
+                });
+
+                answers.push(rowLabel);
+                matchRows.push({ rowLabel, options: opts });
+
+                const chosenVal = $sel.val();
+                const chosenText = clean($sel.find('option:selected').text());
+                if (chosenText && chosenVal && chosenVal !== '0') {
+                    const pairStr = `${rowLabel} -> ${chosenText}`;
+                    selectedAnswers.push(pairStr);
+
+                    const state =
+                        extractCorrectnessFromElement($tr.find('td.control')[0]) ||
+                        extractCorrectnessFromElement(trEl);
+
+                    if (state === 'correct') {
+                        uniquePush(rowCorrects, pairStr, qType);
+                    } else if (state === 'wrong') {
+                        uniquePush(rowWrongs, pairStr, qType);
+                    }
+                }
+            });
+        }
+
+        // 5. ddwtos (перетягування в текст)
+        if (qType === 'ddwtos') {
+            const seenChoices = new Set();
+            $block.find('.answercontainer .draghome').each((_, chipEl) => {
+                if (chipEl.classList.contains('placed')) return;
+                const txt = extractCleanText(chipEl);
+                if (txt && !seenChoices.has(normalizeForCompare(txt))) {
+                    seenChoices.add(normalizeForCompare(txt));
+                    dragChoices.push(txt);
+                    answers.push(txt);
+                }
+            });
+
+            const dropNodes = $block.find('.qtext span.drop').filter((_, el) => !el.classList.contains('draghome'));
+            ddSlotCount = dropNodes.length;
+
+            dropNodes.each((idx, dropEl) => {
+                const slotNum = idx + 1;
+                const placeMatch = (dropEl.className || '').match(/\bplace(\d+)\b/);
+                const inplaceEl = placeMatch
+                    ? $block.find(`.qtext .placed.inplace${placeMatch[1]}`).first()[0]
+                    : null;
+
+                const placedText = inplaceEl ? extractCleanText(inplaceEl) : '';
+                if (placedText) {
+                    const slotAnswer = `[${slotNum}] ${placedText}`;
+                    selectedAnswers.push(slotAnswer);
+
+                    const state =
+                        extractCorrectnessFromElement(inplaceEl) ||
+                        extractCorrectnessFromElement(dropEl);
+
+                    if (state === 'correct') {
+                        uniquePush(rowCorrects, slotAnswer, qType);
+                    } else if (state === 'wrong') {
+                        uniquePush(rowWrongs, slotAnswer, qType);
+                    }
+                }
+            });
+        }
+
+        const { isCorrect, isWrong, isPartial } = determineQuestionState($block);
+
+        const correctAnswers = [];
         const wrongAnswers = [];
 
-        const $rightEl = $block.find('.rightanswer');
-        if ($rightEl.length) {
-            const rightText = clean(
-                $rightEl.text().replace(/^(Правильна відповідь|Правильні відповіді):\s*/i, '')
+        for (const rc of rowCorrects) uniquePush(correctAnswers, rc, qType);
+        for (const rw of rowWrongs) uniquePush(wrongAnswers, rw, qType);
+
+        if (isCorrect && selectedAnswers.length) {
+            for (const sa of selectedAnswers) {
+                uniquePush(correctAnswers, sa, qType);
+            }
+        } else if (isWrong && selectedAnswers.length && !rowCorrects.length) {
+            for (const sa of selectedAnswers) {
+                uniquePush(wrongAnswers, sa, qType);
+            }
+        }
+
+        const $rightEl = $block.find('.rightanswer').first();
+        const shouldParseRightBlock =
+            $rightEl.length > 0 && (
+                !correctAnswers.length ||
+                isPartial ||
+                (qType === 'gapselect' && correctAnswers.length < gapSlots.length) ||
+                (qType === 'match' && correctAnswers.length < matchRows.length) ||
+                (qType === 'ddwtos' && ddSlotCount > 0 && correctAnswers.length < ddSlotCount)
             );
-            if (rightText) correctAnswers.push(rightText);
+
+        if (shouldParseRightBlock) {
+            const parsedRight = parseRightAnswerBlock($rightEl, {
+                qType,
+                answers,
+                questionText,
+                gapSlots,
+                matchRows,
+                dragChoices,
+                ddSlotCount,
+                isSingleChoice
+            });
+
+            for (const ans of parsedRight) {
+                uniquePush(correctAnswers, ans, qType);
+            }
         }
 
-        const feedbackText = clean($block.find('.specificfeedback').text()).toLowerCase();
-        const gradeMatch = clean($block.find('.grade').text()).match(/([\d,.]+)\s*з\s*([\d,.]+)/i);
-        const earnedScore = gradeMatch ? parseFloat(gradeMatch[1].replace(',', '.')) : null;
-        const maxScore = gradeMatch ? parseFloat(gradeMatch[2].replace(',', '.')) : null;
+        // Гарантуємо відсутність конфлікту між correct_answers і wrong_answers
+        const finalWrongs = wrongAnswers.filter(
+            (w) => !correctAnswers.some((c) => answersMatch(c, w, { qType }))
+        );
 
-        const isFullScore = earnedScore !== null && maxScore !== null && maxScore > 0 && earnedScore >= maxScore;
-        const isZeroScore = earnedScore !== null && earnedScore === 0;
-        const isPartial = $block.hasClass('partiallycorrect') || feedbackText.includes('частково');
-
-        const isCorrect = $block.hasClass('correct') ||
-            isFullScore ||
-            (!isPartial && feedbackText.includes('правильна') && !feedbackText.includes('неправильна'));
-
-        const isWrong = $block.hasClass('incorrect') ||
-            isZeroScore ||
-            feedbackText.includes('неправильна');
-
-        if (isCorrect && selectedAnswers.length && !correctAnswers.length) {
-            correctAnswers = [...selectedAnswers];
-        } else if (isWrong && selectedAnswers.length) {
-            wrongAnswers.push(...selectedAnswers);
-        }
-
-        const fingerprint = makeHash(`${questionText}::${qMedia.join(',')}::${[...answers].sort().join('|')}`);
+        const fingerprint = buildQuestionFingerprint(questionText, qMedia, answers);
         const primaryKey = qid ? `qid:${qid}` : `fp:${fingerprint}`;
 
         results.push({
@@ -131,7 +528,7 @@ export function universalMoodleParser() {
             media: qMedia,
             answers,
             correct_answers: correctAnswers,
-            wrong_answers: wrongAnswers,
+            wrong_answers: finalWrongs,
             user_selected: selectedAnswers
         });
     });
