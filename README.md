@@ -33,12 +33,12 @@ flowchart LR
 <table>
 <tr>
 <td align="center" width="50%">
-<img src="https://addons.mozilla.org/user-media/previews/full/468/468020.png?modified=1796252729" alt="Підключення до сервера" width="320">
+<img src="https://addons.mozilla.org/user-media/previews/full/468/468023.png?modified=1796252729" alt="Підключення до сервера" width="320">
 
 <sub><b>Швидке підключення до сервера</b></sub>
 </td>
 <td align="center" width="50%">
-<img src="https://addons.mozilla.org/user-media/previews/full/468/468023.png?modified=1796252729" alt="Статистика бази" width="320">
+<img src="https://addons.mozilla.org/user-media/previews/full/468/468020.png?modified=1796252729" alt="Статистика бази" width="320">
 
 <sub><b>Стан синхронізації та статистика бази</b></sub>
 </td>
@@ -60,20 +60,24 @@ flowchart LR
 
 ## 🚀 Встановлення
 
-### Firefox (ПК та Android):
-
-[- Встановити з Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/moodle-quiz-sync/)
-
-### Chrome, Edge, Brave та інші Chromium-браузери
-
-1. Завантажте архів з останньою версією зі сторінки GitHub Releases.
-2. Розпакуйте архів у постійну папку (не видаляйте її після встановлення — браузер працює з неї).
-3. Відкрийте сторінку розширень (chrome://extensions/ або edge://extensions/) та увімкніть «Режим розробника».
-4. Натисніть «Завантажити розпаковане» (Load unpacked) і виберіть розпаковану папку (де лежить файл manifest.json).
+<div align="center">
+<table>
+  <tr>
+    <td align="center">
+      <b>Chrome, Edge, Brave</b><br>
+      <a href="https://chromewebstore.google.com/detail/pacodbifnnjpgdhlnlmpjmebcdfkfmej">Встановити з Chrome Web Store</a>
+    </td>
+    <td align="center">
+      <b>Firefox (ПК та Android)</b><br>
+      <a href="https://addons.mozilla.org/uk/firefox/addon/moodle-quiz-sync/">Встановити з Firefox Add-ons</a>
+    </td>
+  </tr>
+</table>
+</div>
 
 ### Підключення до бази
 
-Після встановлення натисніть на іконку розширення, введіть Адресу сервера та Секретний токен (отримайте їх у адміністратора вашої групи) і натисніть «Підключити».
+Після встановлення натисніть на іконку розширення, введіть **Адресу сервера** та **Секретний токен** (отримайте їх у адміністратора вашої групи) і натисніть «Підключити».
 
 ## 🖥️ Розгортання власного сервера
 
