@@ -106,6 +106,30 @@ body {
   min-width: 0;
 }
 
+.header-right {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.version-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-card);
+  background: var(--bg-input);
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.25px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  user-select: none;
+}
+
 .back-pill-btn {
   flex: none;
   display: inline-flex;
@@ -975,7 +999,8 @@ button.red:hover:not(:disabled) {
   box-shadow: 0 0 0 2px var(--oneui-blue-soft);
 }
 
-.shortcut-reset-btn {
+.shortcut-reset-btn,
+.gesture-reset-btn {
   flex: none;
   width: 25px;
   height: 25px;
@@ -991,7 +1016,28 @@ button.red:hover:not(:disabled) {
   cursor: pointer;
 }
 
-.shortcut-reset-btn:hover:not(:disabled) {
+.shortcut-reset-btn:hover:not(:disabled),
+.gesture-reset-btn:hover:not(:disabled) {
   background: var(--bg-input);
   color: var(--text-primary);
+}
+
+.gesture-select {
+  height: 25px;
+  padding: 0 7px;
+  border-radius: 8px;
+  border: 1px solid var(--border-card);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  outline: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.gesture-select:focus {
+  border-color: var(--oneui-blue);
+  box-shadow: 0 0 0 2px var(--oneui-blue-soft);
 }

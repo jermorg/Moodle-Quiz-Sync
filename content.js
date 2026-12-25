@@ -44,8 +44,11 @@
 
     const {
         SHORTCUTS_STORAGE_KEY,
+        TOUCH_GESTURES_STORAGE_KEY,
         matchesShortcut,
-        getShortcutsConfig
+        getShortcutsConfig,
+        getTouchGesturesConfig,
+        installTouchGestures
     } = await import(chrome.runtime.getURL('shared/shortcuts.js'));
 
     const {
@@ -63,6 +66,7 @@
     let quizObserverTarget = null;
     let currentIdentity = { siteUrl: window.location.origin, userId: null, userName: null };
     let customShortcuts = await getShortcutsConfig();
+    let customTouchGestures = await getTouchGesturesConfig();
 
     async function isServerConfigured() {
         const config = await getSyncConfig();
@@ -572,6 +576,19 @@
         }
     });
 
+    const touchActionStorageKeys = {
+        hints: 'hintsEnabled',
+        passedTests: 'showPassedTests'
+    };
+
+    installTouchGestures({
+        getConfig: () => customTouchGestures,
+        onAction: (action) => {
+            const storageKey = touchActionStorageKeys[action];
+            return storageKey ? toggleStorageFlag(storageKey) : undefined;
+        }
+    });
+
     document.addEventListener('visibilitychange', () => {
         if (!document.hidden) {
             runBackgroundHighlight();
@@ -592,6 +609,12 @@
         if (changes[SHORTCUTS_STORAGE_KEY]) {
             getShortcutsConfig().then((cfg) => {
                 customShortcuts = cfg;
+            });
+        }
+
+        if (changes[TOUCH_GESTURES_STORAGE_KEY]) {
+            getTouchGesturesConfig().then((cfg) => {
+                customTouchGestures = cfg;
             });
         }
 

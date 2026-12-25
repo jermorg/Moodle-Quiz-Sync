@@ -14,12 +14,15 @@ import {
 
 import {
     SHORTCUTS_STORAGE_KEY,
+    TOUCH_GESTURES_STORAGE_KEY,
     DEFAULT_SHORTCUTS,
+    DEFAULT_TOUCH_GESTURES,
     formatShortcut,
     formatModifiersPreview,
     parseKeyboardEvent,
     matchesShortcut,
-    getShortcutsConfig
+    getShortcutsConfig,
+    getTouchGesturesConfig
 } from './shared/shortcuts.js';
 
 import { escapeHtml, formatScore } from './shared/utils.js';
@@ -29,6 +32,13 @@ const toggleEl = (el, show) => {
     if (el) el.style.display = show ? '' : 'none';
 };
 
+{
+    const versionEl = $id('appVersion');
+    const { version } = chrome.runtime.getManifest();
+    versionEl.textContent = `v${version}`;
+    versionEl.title = `Moodle Quiz Sync — версія ${version}`;
+}
+
 const FEATURE_FLAGS = [
     { key: 'hintsEnabled', elId: 'optHintsEnabled', defaultVal: true },
     { key: 'showPassedTests', elId: 'optShowPassedTests', defaultVal: true }
@@ -37,6 +47,11 @@ const FEATURE_FLAGS = [
 const SHORTCUT_ACTIONS = {
     hints: { btnId: 'shortcutHintsBtn', storageKey: 'hintsEnabled' },
     passedTests: { btnId: 'shortcutPassedBtn', storageKey: 'showPassedTests' }
+};
+
+const TOUCH_GESTURE_SELECT_IDS = {
+    hints: 'touchGestureHints',
+    passedTests: 'touchGesturePassedTests'
 };
 
 let isConnected = false;
@@ -49,6 +64,7 @@ let activeShortcuts = {
     hints: { ...DEFAULT_SHORTCUTS.hints },
     passedTests: { ...DEFAULT_SHORTCUTS.passedTests }
 };
+let activeTouchGestures = { ...DEFAULT_TOUCH_GESTURES };
 let recordingAction = null;
 
 function formatTime(ts) {
@@ -136,6 +152,33 @@ async function saveShortcutsConfig(nextConfig) {
     activeShortcuts = nextConfig;
     await chrome.storage.local.set({ [SHORTCUTS_STORAGE_KEY]: nextConfig });
     renderShortcutButtons();
+}
+
+function renderTouchGestureSelects() {
+    for (const [action, selectId] of Object.entries(TOUCH_GESTURE_SELECT_IDS)) {
+        const select = $id(selectId);
+        select.value = activeTouchGestures[action] || 'off';
+    }
+}
+
+async function saveTouchGesturesConfig(nextConfig) {
+    activeTouchGestures = nextConfig;
+    await chrome.storage.local.set({ [TOUCH_GESTURES_STORAGE_KEY]: nextConfig });
+    renderTouchGestureSelects();
+}
+
+async function setTouchGesture(action, value) {
+    const nextConfig = { ...activeTouchGestures, [action]: value };
+
+    if (value !== 'off') {
+        for (const otherAction of Object.keys(nextConfig)) {
+            if (otherAction !== action && nextConfig[otherAction] === value) {
+                nextConfig[otherAction] = 'off';
+            }
+        }
+    }
+
+    await saveTouchGesturesConfig(nextConfig);
 }
 
 function switchView(viewName) {
@@ -410,6 +453,8 @@ async function refreshUI(preserveView = false) {
 
     activeShortcuts = await getShortcutsConfig();
     renderShortcutButtons();
+    activeTouchGestures = await getTouchGesturesConfig();
+    renderTouchGestureSelects();
 
     const pill = $id('connPill');
     const connText = $id('connText');
@@ -544,6 +589,20 @@ document.addEventListener('DOMContentLoaded', async () => {
         });
     });
 
+    document.querySelectorAll('.gesture-select').forEach((select) => {
+        select.addEventListener('change', async () => {
+            await setTouchGesture(select.dataset.action, select.value);
+        });
+    });
+
+    document.querySelectorAll('.gesture-reset-btn').forEach((btn) => {
+        btn.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            const action = btn.dataset.action;
+            await setTouchGesture(action, DEFAULT_TOUCH_GESTURES[action]);
+        });
+    });
+
     document.addEventListener('click', () => {
         if (recordingAction) {
             recordingAction = null;
@@ -641,6 +700,12 @@ document.addEventListener('DOMContentLoaded', async () => {
             getShortcutsConfig().then((cfg) => {
                 activeShortcuts = cfg;
                 renderShortcutButtons();
+            });
+        }
+        if (changes[TOUCH_GESTURES_STORAGE_KEY]) {
+            getTouchGesturesConfig().then((cfg) => {
+                activeTouchGestures = cfg;
+                renderTouchGestureSelects();
             });
         }
         if (changes[ACTIVE_PROFILE_KEY] || changes[PERSONAL_TESTS_KEY] || changes.quizDatabase || changes.testsStats) {
