@@ -36,11 +36,10 @@
                 "https://*/*"
             ],
             "css": [
-                "styles/background.css"
+                "styles/content.css"
             ],
             "js": [
-                "libs/jquery.min.js",
-                "background.js"
+                "content.js"
             ],
             "run_at": "document_idle"
         }

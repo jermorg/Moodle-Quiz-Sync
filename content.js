@@ -14,16 +14,12 @@
 
     const {
         clean,
+        formatScore,
         normalizeForCompare,
         answersMatch,
         findMatchingOption,
         matchPairToRow,
-        buildQuestionFingerprint,
         extractTestId,
-        extractQuestionId,
-        extractQuestionTextAndMedia,
-        extractOptionData,
-        extractCleanText,
         extractMoodleIdentity
     } = await import(chrome.runtime.getURL('shared/utils.js'));
 
@@ -52,20 +48,14 @@
         getShortcutsConfig
     } = await import(chrome.runtime.getURL('shared/shortcuts.js'));
 
-    const { universalMoodleParser } = await import(
-        chrome.runtime.getURL('parser/parser.js')
-    );
-
-    const $ = window.jQuery;
-    const KNOWN_TYPES = [
-        'multichoice',
-        'truefalse',
-        'shortanswer',
-        'numerical',
-        'match',
-        'gapselect',
-        'ddwtos'
-    ];
+    const {
+        readQuestionDom,
+        universalMoodleParser,
+        extractCourseContext,
+        extractCurrentQuizName,
+        extractCourseActivities,
+        extractPageTestOutcome
+    } = await import(chrome.runtime.getURL('parser/parser.js'));
 
     let highlightRunId = 0;
     let courseBadgesRunId = 0;
@@ -88,76 +78,6 @@
             hintsEnabled: Boolean(hintsEnabled),
             showPassedTests: Boolean(showPassedTests)
         };
-    }
-
-    function extractCourseContext() {
-        const path = window.location.pathname;
-        let courseId = null;
-        let courseName = '';
-
-        if (path.includes('/course/view.php')) {
-            courseId = new URLSearchParams(window.location.search).get('id');
-            courseName = clean(
-                $('#page-header .page-header-headings h1, #page-header h1').first().text()
-            );
-        }
-
-        if (!courseId) {
-            const bodyMatch = document.body.className.match(/\bcourse-(\d+)\b/);
-            if (bodyMatch && bodyMatch[1] !== '1') {
-                courseId = bodyMatch[1];
-            }
-        }
-
-        const $courseCrumb = $('.breadcrumb a[href*="/course/view.php"]').first();
-        if ($courseCrumb.length) {
-            if (!courseId) {
-                try {
-                    const crumbUrl = new URL($courseCrumb.attr('href'), window.location.origin);
-                    courseId = crumbUrl.searchParams.get('id');
-                } catch {}
-            }
-            if (!courseName) {
-                courseName = clean($courseCrumb.attr('title') || $courseCrumb.text());
-            }
-        }
-
-        if (!courseName && path.includes('/course/view.php')) {
-            courseName = clean(document.title.replace(/^Курс:\s*/i, '').split('|')[0]);
-        }
-
-        return {
-            courseId: courseId ? String(courseId) : null,
-            courseName: courseName || null
-        };
-    }
-
-    function extractCurrentQuizName(courseName = null) {
-        const path = window.location.pathname;
-
-        const $quizCrumb = $('.breadcrumb a[href*="/mod/quiz/view.php"]').first();
-        if ($quizCrumb.length) {
-            const crumbName = clean($quizCrumb.attr('title') || $quizCrumb.text());
-            if (crumbName && crumbName !== courseName) return crumbName;
-        }
-
-        if (path.includes('/mod/quiz/view.php')) {
-            const $lastCrumb = $('.breadcrumb li.breadcrumb-item').last().clone();
-            $lastCrumb.find('.accesshide').remove();
-            const lastCrumbText = clean($lastCrumb.text());
-            if (lastCrumbText && lastCrumbText !== courseName) {
-                return lastCrumbText;
-            }
-
-            const pageHeading = clean(
-                $('#page-header .page-header-headings h1, #page-header h1').first().text()
-            );
-            if (pageHeading && pageHeading !== courseName) {
-                return pageHeading;
-            }
-        }
-
-        return null;
     }
 
     async function syncPageMetadata() {
@@ -186,27 +106,10 @@
             return;
         }
 
-        const testsMap = new Map();
-        $('ul[data-for="cmlist"] li.activity.modtype_quiz, li.activity.quiz').each((_, liEl) => {
-            const $li = $(liEl);
-            const testId = String(
-                $li.attr('data-id') ||
-                ($li.attr('id') || '').replace('module-', '') ||
-                ''
-            ).trim();
-            if (!testId) return;
-
-            const $nameClone = $li.find('.activityname .instancename').first().clone();
-            $nameClone.find('.accesshide, .moodle-helper-test-badge, .moodle-helper-personal-badge').remove();
-            const testName = clean($nameClone.text());
-
-            testsMap.set(testId, {
-                testId,
-                testName: testName || null
-            });
-        });
-
-        const tests = Array.from(testsMap.values());
+        const tests = extractCourseActivities().map(({ testId, testName }) => ({
+            testId,
+            testName
+        }));
         if (!courseId && !tests.length) return;
 
         const payload = { courseId, courseName, tests };
@@ -218,140 +121,77 @@
         sessionStorage.setItem(cacheKey, sig);
     }
 
-    function formatScore(num) {
-        if (num === null || num === undefined || Number.isNaN(num)) return '';
-        return Number.isInteger(num) ? String(num) : num.toFixed(2).replace(/\.?0+$/, '');
-    }
-
-    function parseScorePair(text) {
-        const cleaned = clean(text);
-        const match = cleaned.match(/([\d,.]+)\s*(?:з|із|из|\/|out of|of)\s*([\d,.]+)/i);
-        if (!match) return null;
-
-        const earned = parseFloat(match[1].replace(',', '.'));
-        const max = parseFloat(match[2].replace(',', '.'));
-        if (Number.isNaN(earned) || Number.isNaN(max) || max <= 0) return null;
-
-        return { earned, max };
-    }
-
-    function extractPageTestOutcome() {
-        const path = window.location.pathname;
-        const testId = extractTestId();
-        if (!testId) return null;
-
-        if (path.includes('/mod/quiz/review.php')) {
-            let foundScore = null;
-
-            $('table.quizreviewsummary tr').each((_, tr) => {
-                const label = clean($(tr).find('th').text()).toLowerCase();
-                if (label.includes('оцінка') || label.includes('бали') || label.includes('grade') || label.includes('mark')) {
-                    const parsed = parseScorePair($(tr).find('td').text());
-                    if (parsed) {
-                        foundScore = parsed;
-                        return false;
-                    }
-                }
-            });
-
-            return { testId, isCompleted: true, scoreObj: foundScore };
-        }
-
-        if (path.includes('/mod/quiz/view.php')) {
-            let bestScore = null;
-
-            const feedbackText = clean($('#feedback').text());
-            const feedbackScore = parseScorePair(feedbackText);
-            if (feedbackScore) {
-                bestScore = feedbackScore;
-            }
-
-            if (!bestScore) {
-                $('table.quizattemptsummary tbody tr').each((_, tr) => {
-                    const rowText = clean($(tr).text());
-                    const parsed = parseScorePair(rowText);
-                    if (parsed && (!bestScore || parsed.earned > bestScore.earned)) {
-                        bestScore = parsed;
-                    }
-                });
-            }
-
-            const hasAttempts = Boolean(bestScore) || $('table.quizattemptsummary tbody tr').length > 0;
-            if (hasAttempts) {
-                return { testId, isCompleted: true, scoreObj: bestScore };
-            }
-        }
-
-        return null;
-    }
-
     function showToast(text, isError = false) {
-        const $toast = $('<div>')
-            .addClass(`moodle-helper-toast ${isError ? 'is-error' : ''}`)
-            .text(text)
-            .appendTo('body');
+        const toast = document.createElement('div');
+        toast.className = `moodle-helper-toast ${isError ? 'is-error' : ''}`.trim();
+        toast.textContent = text;
+        document.body.appendChild(toast);
 
-        requestAnimationFrame(() => $toast.addClass('is-visible'));
+        requestAnimationFrame(() => toast.classList.add('is-visible'));
         setTimeout(() => {
-            $toast.removeClass('is-visible');
-            setTimeout(() => $toast.remove(), 250);
+            toast.classList.remove('is-visible');
+            setTimeout(() => toast.remove(), 250);
         }, 3500);
     }
 
     function clearHighlights() {
-        $('.moodle-helper-mark').removeClass('moodle-helper-mark is-correct is-wrong');
-        $('.moodle-helper-badge, .moodle-helper-header-status, .moodle-helper-text-hint').remove();
-        $('.moodle-helper-select-correct').removeClass('moodle-helper-select-correct');
-        $('[data-mh-orig-title]').each((_, el) => {
+        document.querySelectorAll('.moodle-helper-mark').forEach((el) => {
+            el.classList.remove('moodle-helper-mark', 'is-correct', 'is-wrong');
+        });
+        document.querySelectorAll('.moodle-helper-badge, .moodle-helper-header-status, .moodle-helper-text-hint')
+            .forEach((el) => el.remove());
+        document.querySelectorAll('.moodle-helper-select-correct').forEach((el) => {
+            el.classList.remove('moodle-helper-select-correct');
+        });
+        document.querySelectorAll('[data-mh-orig-title]').forEach((el) => {
             const orig = el.getAttribute('data-mh-orig-title');
-            if (orig) {
-                el.setAttribute('title', orig);
-            } else {
-                el.removeAttribute('title');
-            }
+            if (orig) el.setAttribute('title', orig);
+            else el.removeAttribute('title');
             el.removeAttribute('data-mh-orig-title');
         });
     }
 
-    function markSelectCorrect($select, hintText) {
-        const el = $select[0];
-        if (!el) return;
-        $select.addClass('moodle-helper-select-correct');
+    function markSelectCorrect(selectEl, hintText) {
+        if (!selectEl) return;
+        selectEl.classList.add('moodle-helper-select-correct');
         if (hintText) {
-            if (!el.hasAttribute('data-mh-orig-title')) {
-                el.setAttribute('data-mh-orig-title', el.getAttribute('title') || '');
+            if (!selectEl.hasAttribute('data-mh-orig-title')) {
+                selectEl.setAttribute('data-mh-orig-title', selectEl.getAttribute('title') || '');
             }
-            el.setAttribute('title', hintText);
+            selectEl.setAttribute('title', hintText);
         }
     }
 
-    function renderTextHint($container, text, isCorrect) {
-        if (!$container.length || !text) return;
-        $('<div>')
-            .addClass(`moodle-helper-text-hint ${isCorrect ? 'is-correct' : 'is-wrong'}`)
-            .text(text)
-            .appendTo($container);
+    function renderTextHint(containerEl, text, isCorrect) {
+        if (!containerEl || !text) return;
+        const hint = document.createElement('div');
+        hint.className = `moodle-helper-text-hint ${isCorrect ? 'is-correct' : 'is-wrong'}`;
+        hint.textContent = text;
+        containerEl.appendChild(hint);
     }
 
     function clearCourseTestBadges() {
-        $('.moodle-helper-test-badge, .moodle-helper-personal-badge').remove();
-        $('.moodle-helper-test-card').removeClass('moodle-helper-test-card is-solved is-partial');
+        document.querySelectorAll('.moodle-helper-test-badge, .moodle-helper-personal-badge')
+            .forEach((el) => el.remove());
+        document.querySelectorAll('.moodle-helper-test-card').forEach((el) => {
+            el.classList.remove('moodle-helper-test-card', 'is-solved', 'is-partial');
+        });
     }
 
-    function paintRow($row, rowStateClass, badgeStateClass, labelText) {
-        $row.addClass(`moodle-helper-mark ${rowStateClass}`);
+    function paintRow(rowEl, rowStateClass, badgeStateClass, labelText) {
+        rowEl.classList.add('moodle-helper-mark', rowStateClass);
 
-        const $badge = $('<span>')
-            .addClass(`moodle-helper-badge ${badgeStateClass}`)
-            .text(labelText);
+        const badge = document.createElement('span');
+        badge.className = `moodle-helper-badge ${badgeStateClass}`;
+        badge.textContent = labelText;
 
-        const $target = $row.find('.d-flex').length ? $row.find('.d-flex').first() : $row;
-        $target.append($badge);
+        const target = rowEl.querySelector('.d-flex') || rowEl;
+        target.appendChild(badge);
     }
 
-    function renderHeaderStatus($block, hasCorrect, isDeduced, wrongCount, totalOptions) {
-        const $infoBox = $block.find('.info');
-        if (!$infoBox.length) return;
+    function renderHeaderStatus(blockEl, hasCorrect, isDeduced, wrongCount, totalOptions) {
+        const infoBox = blockEl.querySelector('.info');
+        if (!infoBox) return;
 
         let statusText;
         if (hasCorrect) {
@@ -362,15 +202,24 @@
             statusText = `База: є спроби (${wrongCount})`;
         }
 
-        $('<div>')
-            .addClass(`moodle-helper-header-status ${hasCorrect ? 'has-correct' : 'is-partial'}`)
-            .text(statusText)
-            .appendTo($infoBox);
+        const statusEl = document.createElement('div');
+        statusEl.className = `moodle-helper-header-status ${hasCorrect ? 'has-correct' : 'is-partial'}`;
+        statusEl.textContent = statusText;
+        infoBox.appendChild(statusEl);
     }
 
     function reconnectQuizObserver() {
         if (quizObserver && quizObserverTarget) {
             quizObserver.observe(quizObserverTarget, { childList: true, subtree: true });
+        }
+    }
+
+    function withObserverPaused(fn) {
+        if (quizObserver) quizObserver.disconnect();
+        try {
+            return fn();
+        } finally {
+            reconnectQuizObserver();
         }
     }
 
@@ -423,17 +272,11 @@
 
         const testsStats = hintsEnabled ? (storage.testsStats || {}) : {};
 
-        $('ul[data-for="cmlist"] li.activity.modtype_quiz, li.activity.quiz').each((_, liEl) => {
-            const $li = $(liEl);
-            const testId = String(
-                $li.attr('data-id') ||
-                ($li.attr('id') || '').replace('module-', '') ||
-                ''
-            );
-            if (!testId) return;
-
-            const $instanceName = $li.find('.activityname .instancename').first();
-            const $anchor = $instanceName.length ? $instanceName : $li.find('.activityname').first();
+        for (const { testId, instanceNameEl, activityNameEl, cardEl } of extractCourseActivities()) {
+            const appendBadge = (badgeEl) => {
+                if (instanceNameEl) instanceNameEl.after(badgeEl);
+                else if (activityNameEl) activityNameEl.appendChild(badgeEl);
+            };
 
             if (showPassedTests && personalTests[testId]) {
                 const pInfo = personalTests[testId];
@@ -442,54 +285,39 @@
                     ? `✓ ${formatScore(pInfo.earned)}/${formatScore(pInfo.max)}`
                     : '✓ Пройдено';
 
-                const $personalBadge = $('<span>')
-                    .addClass('moodle-helper-personal-badge')
-                    .attr('title', hasScore ? `Ваш найкращий результат: ${formatScore(pInfo.earned)} з ${formatScore(pInfo.max)}` : 'Ви вже проходили цей тест')
-                    .text(label);
-
-                if ($instanceName.length) {
-                    $instanceName.after($personalBadge);
-                } else {
-                    $anchor.append($personalBadge);
-                }
+                const personalBadge = document.createElement('span');
+                personalBadge.className = 'moodle-helper-personal-badge';
+                personalBadge.title = hasScore
+                    ? `Ваш найкращий результат: ${formatScore(pInfo.earned)} з ${formatScore(pInfo.max)}`
+                    : 'Ви вже проходили цей тест';
+                personalBadge.textContent = label;
+                appendBadge(personalBadge);
             }
 
             if (hintsEnabled && testsStats[testId] && testsStats[testId].total > 0) {
                 const stats = testsStats[testId];
                 const hasSolved = stats.solved > 0;
                 const stateClass = hasSolved ? 'is-solved' : 'is-partial';
-                const badgeText = hasSolved
+
+                if (cardEl) {
+                    cardEl.classList.add('moodle-helper-test-card', stateClass);
+                }
+
+                const badge = document.createElement('span');
+                badge.className = `moodle-helper-test-badge ${stateClass}`;
+                badge.textContent = hasSolved
                     ? `${stats.solved} / ${stats.total} правильних`
                     : `${stats.total} у базі • без ✓`;
-
-                const $card = $li.find('.activity-item[data-region="activity-card"]').first();
-                if ($card.length) {
-                    $card.addClass(`moodle-helper-test-card ${stateClass}`);
-                }
-
-                const $badge = $('<span>')
-                    .addClass(`moodle-helper-test-badge ${stateClass}`)
-                    .text(badgeText);
-
-                if ($instanceName.length) {
-                    $instanceName.after($badge);
-                } else {
-                    $anchor.append($badge);
-                }
+                appendBadge(badge);
             }
-        });
+        }
     }
 
     async function runBackgroundHighlight() {
         const currentRunId = ++highlightRunId;
 
         if (!(await isServerConfigured())) {
-            if (quizObserver) quizObserver.disconnect();
-            try {
-                clearHighlights();
-            } finally {
-                reconnectQuizObserver();
-            }
+            withObserverPaused(clearHighlights);
             return;
         }
 
@@ -497,23 +325,13 @@
         if (currentRunId !== highlightRunId) return;
 
         if (!hintsEnabled) {
-            if (quizObserver) quizObserver.disconnect();
-            try {
-                clearHighlights();
-            } finally {
-                reconnectQuizObserver();
-            }
+            withObserverPaused(clearHighlights);
             return;
         }
 
-        const blocks = $('.que').get();
+        const blocks = Array.from(document.querySelectorAll('.que'));
         if (!blocks.length) {
-            if (quizObserver) quizObserver.disconnect();
-            try {
-                clearHighlights();
-            } finally {
-                reconnectQuizObserver();
-            }
+            withObserverPaused(clearHighlights);
             return;
         }
 
@@ -522,76 +340,27 @@
 
         const dbIndex = buildQuestionIndex(db);
 
-        if (quizObserver) quizObserver.disconnect();
-        try {
+        withObserverPaused(() => {
             clearHighlights();
             if (!Object.keys(db).length) return;
 
             for (const blockEl of blocks) {
-                const $block = $(blockEl);
-                if ($block.hasClass('informationitem')) continue;
+                const q = readQuestionDom(blockEl);
+                if (!q) continue;
 
-                const detectedType = KNOWN_TYPES.find((t) => $block.hasClass(t)) || 'unknown';
-                const qid = extractQuestionId($block);
-                const { questionText, qMedia } = extractQuestionTextAndMedia($block, detectedType);
+                const {
+                    qid,
+                    qType: detectedType,
+                    questionText,
+                    qMedia,
+                    answers: currentOptions,
+                    rowItems,
+                    gapSlots,
+                    matchRows,
+                    isSingleChoice,
+                    fingerprint
+                } = q;
 
-                if (!questionText && !qMedia.length) continue;
-
-                const rowItems = [];
-                const currentOptions = [];
-                const gapSelects = [];
-                const matchRows = [];
-
-                if (detectedType === 'gapselect') {
-                    $block.find('.qtext select').each((idx, selEl) => {
-                        const $sel = $(selEl);
-                        const slotNum = idx + 1;
-                        const slotOpts = [];
-                        $sel.find('option').each((_, optEl) => {
-                            const val = $(optEl).attr('value');
-                            const txt = clean($(optEl).text());
-                            if (val && val !== '0' && txt) {
-                                slotOpts.push(txt);
-                                currentOptions.push(`[${slotNum}] ${txt}`);
-                            }
-                        });
-                        gapSelects.push({ slotNum, $select: $sel, options: slotOpts });
-                    });
-                } else if (detectedType === 'match') {
-                    $block.find('.answer tr').each((_, trEl) => {
-                        const $tr = $(trEl);
-                        const $sel = $tr.find('select').first();
-                        if (!$sel.length) return;
-                        const rowLabel = extractCleanText($tr.find('td.text').first());
-                        if (!rowLabel) return;
-
-                        const opts = [];
-                        $sel.find('option').each((_, optEl) => {
-                            const val = $(optEl).attr('value');
-                            const txt = clean($(optEl).text());
-                            if (val && val !== '0' && txt) {
-                                opts.push(txt);
-                            }
-                        });
-
-                        currentOptions.push(rowLabel);
-                        matchRows.push({ rowLabel, $select: $sel, options: opts });
-                    });
-                } else if (detectedType !== 'ddwtos') {
-                    $block.find('.answer > div, .answer tr').each((_, rowEl) => {
-                        const opt = extractOptionData(rowEl);
-                        if (!opt || !opt.fullOption) return;
-
-                        rowItems.push({
-                            $row: $(rowEl),
-                            optionText: opt.fullOption,
-                            inputType: opt.inputType
-                        });
-                        currentOptions.push(opt.fullOption);
-                    });
-                }
-
-                const fingerprint = buildQuestionFingerprint(questionText, qMedia, currentOptions);
                 const entry = lookupQuestion(
                     db,
                     qid,
@@ -614,14 +383,7 @@
                 let isDeduced = false;
 
                 // Виключення працює виключно для single-choice (radio / truefalse)
-                const isSingleChoice =
-                    detectedType !== 'gapselect' &&
-                    detectedType !== 'match' &&
-                    detectedType !== 'ddwtos' &&
-                    rowItems.length > 1 &&
-                    rowItems.every((r) => r.inputType === 'radio');
-
-                if (isSingleChoice && !deducedCorrects.length && wrongList.length > 0) {
+                if (isSingleChoice && rowItems.length > 1 && !deducedCorrects.length && wrongList.length > 0) {
                     const remaining = rowItems.filter(
                         (r) => !wrongList.some((w) => answersMatch(w, r.optionText, { qType: effectiveType }))
                     );
@@ -640,38 +402,36 @@
 
                 // 1. gapselect
                 if (detectedType === 'gapselect') {
-                    renderHeaderStatus($block, deducedCorrects.length > 0, false, wrongList.length, 0);
+                    renderHeaderStatus(blockEl, deducedCorrects.length > 0, false, wrongList.length, 0);
 
                     if (deducedCorrects.length) {
-                        for (const slot of gapSelects) {
+                        for (const slot of gapSlots) {
                             const prefix = `[${slot.slotNum}] `;
                             const matchEntry = deducedCorrects.find((c) => c.startsWith(prefix));
                             if (matchEntry) {
                                 const expectedVal = clean(matchEntry.slice(prefix.length));
                                 const matchedOpt = findMatchingOption(expectedVal, slot.options);
                                 markSelectCorrect(
-                                    slot.$select,
+                                    slot.selectEl,
                                     `Правильно: ${matchedOpt || expectedVal}`
                                 );
                             }
                         }
                     }
 
-                    const $targetContainer = $block.find('.formulation').length
-                        ? $block.find('.formulation')
-                        : $block.find('.qtext');
+                    const targetContainer = blockEl.querySelector('.formulation') || blockEl.querySelector('.qtext');
                     const isStructured = deducedCorrects.some((c) => /^\[\d+\]\s+/.test(c));
                     const hintText = deducedCorrects.length
                         ? `${isStructured ? 'Правильні пропуски' : 'Правильна відповідь'}: ${deducedCorrects.join(' | ')}`
                         : `Неправильні спроби: ${wrongList.join(' | ')}`;
 
-                    renderTextHint($targetContainer, hintText, deducedCorrects.length > 0);
+                    renderTextHint(targetContainer, hintText, deducedCorrects.length > 0);
                     continue;
                 }
 
                 // 2. match
                 if (detectedType === 'match') {
-                    renderHeaderStatus($block, deducedCorrects.length > 0, false, wrongList.length, 0);
+                    renderHeaderStatus(blockEl, deducedCorrects.length > 0, false, wrongList.length, 0);
 
                     const rowLabels = matchRows.map((r) => r.rowLabel);
                     const rowByLabel = new Map(matchRows.map((r) => [r.rowLabel, r]));
@@ -685,20 +445,18 @@
 
                             const matchedOpt = findMatchingOption(parsed.answerText, rowInfo.options);
                             markSelectCorrect(
-                                rowInfo.$select,
+                                rowInfo.selectEl,
                                 `Правильно: ${matchedOpt || parsed.answerText}`
                             );
                         }
                     }
 
-                    const $targetContainer = $block.find('.answer').length
-                        ? $block.find('.answer')
-                        : $block.find('.formulation');
+                    const targetContainer = blockEl.querySelector('.answer') || blockEl.querySelector('.formulation');
                     const hintText = deducedCorrects.length
                         ? `Правильні відповідності: ${deducedCorrects.join(' | ')}`
                         : `Неправильні спроби: ${wrongList.join(' | ')}`;
 
-                    renderTextHint($targetContainer, hintText, deducedCorrects.length > 0);
+                    renderTextHint(targetContainer, hintText, deducedCorrects.length > 0);
                     continue;
                 }
 
@@ -734,12 +492,12 @@
                     let matchedWrongRowCount = 0;
                     let matchedAnyRow = false;
 
-                    for (const { $row, optionText } of rowItems) {
+                    for (const { rowEl, optionText } of rowItems) {
                         const normOpt = normalizeForCompare(optionText);
                         if (correctRowSet.has(normOpt)) {
                             matchedAnyRow = true;
                             paintRow(
-                                $row,
+                                rowEl,
                                 'is-correct',
                                 isDeduced ? 'is-deduced' : 'is-correct',
                                 isDeduced ? '✓ Виключенням' : '✓ Правильно'
@@ -747,32 +505,29 @@
                         } else if (wrongRowSet.has(normOpt)) {
                             matchedAnyRow = true;
                             matchedWrongRowCount++;
-                            paintRow($row, 'is-wrong', 'is-wrong', '✕ Неправильно');
+                            paintRow(rowEl, 'is-wrong', 'is-wrong', '✕ Неправильно');
                         }
                     }
 
                     renderHeaderStatus(
-                        $block,
+                        blockEl,
                         deducedCorrects.length > 0,
                         isDeduced,
                         matchedWrongRowCount || wrongList.length,
                         matchedWrongRowCount ? currentOptions.length : 0
                     );
 
-                    // Якщо відповіді не зійшлися з жодним рядком (або зійшлися не всі), показуємо текстом
-                    const $answerBlock = $block.find('.answer').length
-                        ? $block.find('.answer')
-                        : $block.find('.formulation');
+                    const answerBlock = blockEl.querySelector('.answer') || blockEl.querySelector('.formulation');
 
                     if (unmatchedCorrects.length > 0) {
                         renderTextHint(
-                            $answerBlock,
+                            answerBlock,
                             `${matchedAnyRow ? 'Інші правильні відповіді' : 'Правильна відповідь'}: ${unmatchedCorrects.join(' | ')}`,
                             true
                         );
                     } else if (!matchedAnyRow && unmatchedWrongs.length > 0) {
                         renderTextHint(
-                            $answerBlock,
+                            answerBlock,
                             `Неправильні спроби: ${unmatchedWrongs.join(' | ')}`,
                             false
                         );
@@ -782,27 +537,22 @@
                 }
 
                 // 4. ddwtos, shortanswer, numerical, unknown без radio/checkbox
-                renderHeaderStatus($block, deducedCorrects.length > 0, false, wrongList.length, 0);
-                const $answerBlock = $block.find('.answer').length
-                    ? $block.find('.answer')
-                    : $block.find('.formulation');
+                renderHeaderStatus(blockEl, deducedCorrects.length > 0, false, wrongList.length, 0);
+                const answerBlock = blockEl.querySelector('.answer') || blockEl.querySelector('.formulation');
 
-                if ($answerBlock.length) {
+                if (answerBlock) {
                     const hintText = deducedCorrects.length
                         ? `Правильна відповідь: ${deducedCorrects.join(' | ')}`
                         : `Неправильні спроби: ${wrongList.join(' | ')}`;
-                    renderTextHint($answerBlock, hintText, deducedCorrects.length > 0);
+                    renderTextHint(answerBlock, hintText, deducedCorrects.length > 0);
                 }
             }
-        } finally {
-            reconnectQuizObserver();
-        }
+        });
     }
 
     async function toggleStorageFlag(key) {
         const current = await chrome.storage.local.get({ [key]: true });
-        const nextValue = !current[key];
-        await chrome.storage.local.set({ [key]: nextValue });
+        await chrome.storage.local.set({ [key]: !current[key] });
     }
 
     document.addEventListener('keydown', async (e) => {
@@ -871,7 +621,7 @@
         }
     });
 
-    $(async function () {
+    async function init() {
         const path = window.location.pathname;
         currentIdentity = extractMoodleIdentity();
 
@@ -910,7 +660,7 @@
 
         if (path.includes('/mod/quiz/review.php')) {
             try {
-                const scraped = await universalMoodleParser();
+                const scraped = universalMoodleParser();
                 if (scraped.length > 0) {
                     await addQuestionsToDatabase(scraped);
                     const { courseId, courseName } = extractCourseContext();
@@ -962,7 +712,6 @@
         await runBackgroundHighlight();
         await highlightCourseTests();
 
-        // Безпечний observer для дорендерених формул (MathJax) або динамічних питань на /mod/quiz/
         if (regionMain && path.includes('/mod/quiz/')) {
             let quizTimer = null;
             quizObserverTarget = regionMain;
@@ -975,5 +724,11 @@
             });
             reconnectQuizObserver();
         }
-    });
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', init);
+    } else {
+        init();
+    }
 })();

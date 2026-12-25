@@ -1,8 +1,10 @@
 import {
+    KNOWN_TYPES,
     clean,
     normalizeForCompare,
     stripTrailingPeriod,
     stripRightAnswerPrefix,
+    parseScorePair,
     buildQuestionFingerprint,
     detectTrueFalseCanonical,
     answersMatch,
@@ -13,20 +15,12 @@ import {
     extractMediaSignatures,
     extractCleanText,
     extractMatchRowLabel,
+    extractActivityTestId,
+    extractTestId,
     extractQuestionId,
     extractQuestionTextAndMedia,
     extractOptionData
 } from '../shared/utils.js';
-
-const KNOWN_TYPES = [
-    'multichoice',
-    'truefalse',
-    'shortanswer',
-    'numerical',
-    'match',
-    'gapselect',
-    'ddwtos'
-];
 
 function uniquePush(list, value, qType = null) {
     const cleaned = clean(value);
@@ -42,22 +36,134 @@ function escapeRegex(str) {
     return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function parseQuestionGrade($block) {
-    const gradeText = clean($block.find('.grade').text());
-    const match = gradeText.match(/([\d,.]+)\s*(?:з|із|из|\/|out of|of)\s*([\d,.]+)/i);
-    if (!match) return { earned: null, max: null };
-
-    const earned = parseFloat(match[1].replace(',', '.'));
-    const max = parseFloat(match[2].replace(',', '.'));
-    if (Number.isNaN(earned) || Number.isNaN(max) || max <= 0) {
-        return { earned: null, max: null };
+function readSelectOptions(selectEl) {
+    const options = [];
+    for (const optEl of selectEl.querySelectorAll('option')) {
+        const val = optEl.getAttribute('value');
+        const txt = clean(optEl.textContent);
+        if (val && val !== '0' && txt) {
+            options.push(txt);
+        }
     }
-    return { earned, max };
+    const chosenVal = selectEl.value;
+    const selectedOpt = selectEl.options[selectEl.selectedIndex];
+    const chosenText = selectedOpt ? clean(selectedOpt.textContent) : '';
+    return {
+        options,
+        chosenVal,
+        chosenText: chosenVal && chosenVal !== '0' ? chosenText : ''
+    };
 }
 
-function determineQuestionState($block) {
-    const feedbackText = normalizeForCompare($block.find('.specificfeedback').text());
-    const { earned, max } = parseQuestionGrade($block);
+export function readQuestionDom(blockEl) {
+    if (!blockEl || blockEl.classList.contains('informationitem')) return null;
+
+    const qid = extractQuestionId(blockEl);
+    const qType = KNOWN_TYPES.find((t) => blockEl.classList.contains(t)) || 'unknown';
+    const { questionText, qMedia } = extractQuestionTextAndMedia(blockEl, qType);
+
+    if (!questionText && !qMedia.length) return null;
+
+    const answers = [];
+    const rowItems = [];
+    const gapSlots = [];
+    const matchRows = [];
+    const dragChoices = [];
+    const ddSlots = [];
+    let textInputVal = '';
+
+    if (qType === 'gapselect') {
+        blockEl.querySelectorAll('.qtext select').forEach((selEl, idx) => {
+            const slotNum = idx + 1;
+            const { options, chosenText } = readSelectOptions(selEl);
+            for (const txt of options) {
+                answers.push(`[${slotNum}] ${txt}`);
+            }
+            gapSlots.push({ slotNum, selectEl: selEl, options, chosenText });
+        });
+    } else if (qType === 'match') {
+        for (const trEl of blockEl.querySelectorAll('.answer tr')) {
+            const selEl = trEl.querySelector('select');
+            if (!selEl) continue;
+
+            const rowLabel = extractMatchRowLabel(trEl.querySelector('td.text'));
+            if (!rowLabel) continue;
+
+            const { options, chosenText } = readSelectOptions(selEl);
+            answers.push(rowLabel);
+            matchRows.push({ rowLabel, trEl, selectEl: selEl, options, chosenText });
+        }
+    } else if (qType === 'ddwtos') {
+        const seenChoices = new Set();
+        for (const chipEl of blockEl.querySelectorAll('.answercontainer .draghome')) {
+            const txt = extractCleanText(chipEl);
+            const norm = normalizeForCompare(txt);
+            if (txt && !seenChoices.has(norm)) {
+                seenChoices.add(norm);
+                dragChoices.push(txt);
+                answers.push(txt);
+            }
+        }
+
+        const dropNodes = Array.from(blockEl.querySelectorAll('.qtext span.drop')).filter(
+            (el) => !el.classList.contains('draghome') && !el.closest('.answercontainer')
+        );
+
+        dropNodes.forEach((dropEl, idx) => {
+            const slotNum = idx + 1;
+            const placeMatch = (dropEl.className || '').match(/\bplace(\d+)\b/);
+            const inplaceEl = placeMatch
+                ? blockEl.querySelector(`.qtext .placed.inplace${placeMatch[1]}`)
+                : null;
+            const placedText = inplaceEl ? extractCleanText(inplaceEl) : '';
+            ddSlots.push({ slotNum, dropEl, inplaceEl, placedText });
+        });
+    } else {
+        for (const rowEl of blockEl.querySelectorAll('.answer > div, .answer tr')) {
+            const opt = extractOptionData(rowEl);
+            if (!opt || !opt.fullOption) continue;
+
+            rowItems.push({
+                rowEl,
+                optionText: opt.fullOption,
+                inputType: opt.inputType,
+                isChecked: opt.isChecked
+            });
+            answers.push(opt.fullOption);
+        }
+
+        if (!answers.length) {
+            const textInput = blockEl.querySelector('.answer input[type="text"], .answer input[type="number"]');
+            textInputVal = clean(textInput?.value || '');
+        }
+    }
+
+    const isSingleChoice = rowItems.length > 0 && rowItems.every((r) => r.inputType === 'radio');
+    const fingerprint = buildQuestionFingerprint(questionText, qMedia, answers);
+
+    return {
+        qid,
+        qType,
+        questionText,
+        qMedia,
+        answers,
+        rowItems,
+        gapSlots,
+        matchRows,
+        dragChoices,
+        ddSlots,
+        textInputVal,
+        isSingleChoice,
+        fingerprint
+    };
+}
+
+function determineQuestionState(blockEl) {
+    const feedbackText = normalizeForCompare(blockEl.querySelector('.specificfeedback')?.textContent || '');
+    const gradeText = blockEl.querySelector('.grade')?.textContent || '';
+    const parsedGrade = parseScorePair(gradeText);
+    const earned = parsedGrade ? parsedGrade.earned : null;
+    const max = parsedGrade ? parsedGrade.max : null;
 
     const hasScore = earned !== null && max !== null && max > 0;
     const isFullScore = hasScore && earned >= max - 1e-9;
@@ -65,21 +171,13 @@ function determineQuestionState($block) {
     const isPartialScore = hasScore && earned > 1e-9 && earned < max - 1e-9;
 
     const isPartial =
-        $block.hasClass('partiallycorrect') ||
+        blockEl.classList.contains('partiallycorrect') ||
         isPartialScore ||
         /частково|partially correct|частично/.test(feedbackText);
 
-    if (isPartial) {
-        return { isCorrect: false, isWrong: false, isPartial: true };
-    }
-
-    if ($block.hasClass('correct') || isFullScore) {
-        return { isCorrect: true, isWrong: false, isPartial: false };
-    }
-
-    if ($block.hasClass('incorrect') || isZeroScore) {
-        return { isCorrect: false, isWrong: true, isPartial: false };
-    }
+    if (isPartial) return { isCorrect: false, isWrong: false, isPartial: true };
+    if (blockEl.classList.contains('correct') || isFullScore) return { isCorrect: true, isWrong: false, isPartial: false };
+    if (blockEl.classList.contains('incorrect') || isZeroScore) return { isCorrect: false, isWrong: true, isPartial: false };
 
     const fbWrong = /неправильн|incorrect|неверн/.test(feedbackText);
     const fbCorrect = !fbWrong && /правильн|correct|верн/.test(feedbackText);
@@ -91,7 +189,6 @@ function parseSlotRightAnswersFromTemplate(questionText, rawRight, slotOptionsLi
         return [];
     }
 
-    // 1. Формат із квадратними дужками: "Сонце встає на [сході] і сідає на [заході]."
     const bracketMatches = [];
     const bracketRe = /\[([^\]]+)\]/g;
     let m;
@@ -113,7 +210,6 @@ function parseSlotRightAnswersFromTemplate(questionText, rawRight, slotOptionsLi
         if (allValid) return matched;
     }
 
-    // 2. Шаблонне зіставлення без дужок (з обмеженням на розмір для безпеки regex)
     if (questionText && slotOptionsList.length <= 10 && rawRight.length <= 2000) {
         const parts = [];
         let remainingQ = questionText;
@@ -221,7 +317,6 @@ function parseMatchRightAnswers(rawRight, matchRows) {
         if (parsed.length > 0) return parsed;
     }
 
-    // Fallback: просте розбиття за комою/крапкою з комою
     for (const chunk of text.split(/\s*[;,]\s*/).filter(Boolean)) {
         const pair = matchPairToRow(chunk, rowLabels);
         if (!pair) continue;
@@ -235,18 +330,18 @@ function parseMatchRightAnswers(rawRight, matchRows) {
     return parsed;
 }
 
-function parseRightAnswerBlock($rightEl, ctx) {
-    if (!$rightEl.length) return [];
+function parseRightAnswerBlock(rightEl, ctx) {
+    if (!rightEl) return [];
 
-    const rightMedia = extractMediaSignatures($rightEl);
-    const rawText = stripRightAnswerPrefix(extractCleanText($rightEl));
+    const rightMedia = extractMediaSignatures(rightEl);
+    const rawText = stripRightAnswerPrefix(extractCleanText(rightEl));
     const combinedRight = [rawText, ...rightMedia.map((m) => `[img:${m}]`)]
         .filter(Boolean)
         .join(' ');
 
     if (!combinedRight) return [];
 
-    const { qType, answers, questionText, gapSlots, matchRows, dragChoices, isSingleChoice } = ctx;
+    const { qType, answers, questionText, gapSlots, matchRows, dragChoices, ddSlotCount, isSingleChoice } = ctx;
 
     if (qType === 'truefalse') {
         const matched = findMatchingOption(rawText, answers, { qType: 'truefalse' });
@@ -270,33 +365,29 @@ function parseRightAnswerBlock($rightEl, ctx) {
 
     if (qType === 'gapselect') {
         const parsedSlots = parseSlotRightAnswersFromTemplate(questionText, rawText, gapSlots);
-        if (parsedSlots.length) return parsedSlots;
-        return [combinedRight];
+        return parsedSlots.length ? parsedSlots : [combinedRight];
     }
 
     if (qType === 'match') {
         const parsedPairs = parseMatchRightAnswers(rawText, matchRows);
-        if (parsedPairs.length) return parsedPairs;
-        return [combinedRight];
+        return parsedPairs.length ? parsedPairs : [combinedRight];
     }
 
     if (qType === 'ddwtos') {
         const ddSlots = dragChoices.length
-            ? Array.from({ length: ctx.ddSlotCount }, (_, idx) => ({
+            ? Array.from({ length: ddSlotCount }, (_, idx) => ({
                 slotNum: idx + 1,
                 options: dragChoices
             }))
             : [];
         const parsedDd = parseSlotRightAnswersFromTemplate(questionText, rawText, ddSlots);
-        if (parsedDd.length) return parsedDd;
-        return [combinedRight];
+        return parsedDd.length ? parsedDd : [combinedRight];
     }
 
     if (qType === 'shortanswer' || qType === 'numerical') {
         return [stripTrailingPeriod(combinedRight)];
     }
 
-    // unknown або кастомний тип плагіна
     if (answers.length) {
         const matched = extractMatchingAnswersFromText(combinedRight, answers, { qType });
         if (matched.length) return matched;
@@ -305,189 +396,87 @@ function parseRightAnswerBlock($rightEl, ctx) {
 }
 
 export function universalMoodleParser() {
-    const $ = window.jQuery;
     const results = [];
 
-    $('.que').each((_, blockEl) => {
-        const $block = $(blockEl);
-        if ($block.hasClass('informationitem')) return;
+    for (const blockEl of document.querySelectorAll('.que')) {
+        const q = readQuestionDom(blockEl);
+        if (!q) continue;
 
-        const qid = extractQuestionId($block);
-        const qType = KNOWN_TYPES.find((t) => $block.hasClass(t)) || 'unknown';
-        const { questionText, qMedia } = extractQuestionTextAndMedia($block, qType);
+        const {
+            qid,
+            qType,
+            questionText,
+            qMedia,
+            answers,
+            rowItems,
+            gapSlots,
+            matchRows,
+            dragChoices,
+            ddSlots,
+            textInputVal,
+            isSingleChoice,
+            fingerprint
+        } = q;
 
-        if (!questionText && !qMedia.length) return;
-
-        const answers = [];
         const selectedAnswers = [];
         const rowCorrects = [];
         const rowWrongs = [];
-        const gapSlots = [];
-        const matchRows = [];
-        const dragChoices = [];
-        let ddSlotCount = 0;
-        let isSingleChoice = false;
 
-        // 1. Radio / Checkbox (multichoice, truefalse, кастомні типи)
-        if (qType !== 'gapselect' && qType !== 'match' && qType !== 'ddwtos') {
-            const inputTypes = [];
-            $block.find('.answer > div, .answer tr').each((_, rowEl) => {
-                const opt = extractOptionData(rowEl);
-                if (!opt || !opt.fullOption) return;
-
-                inputTypes.push(opt.inputType);
-                answers.push(opt.fullOption);
-
-                if (opt.isChecked) {
-                    selectedAnswers.push(opt.fullOption);
-                }
-
-                const rowState = extractCorrectnessFromElement(rowEl);
-                if (rowState === 'correct') {
-                    uniquePush(rowCorrects, opt.fullOption, qType);
-                } else if (rowState === 'wrong' && opt.isChecked) {
-                    uniquePush(rowWrongs, opt.fullOption, qType);
-                }
-            });
-
-            if (inputTypes.length > 0 && inputTypes.every((t) => t === 'radio')) {
-                isSingleChoice = true;
+        for (const item of rowItems) {
+            if (item.isChecked) selectedAnswers.push(item.optionText);
+            const rowState = extractCorrectnessFromElement(item.rowEl);
+            if (rowState === 'correct') {
+                uniquePush(rowCorrects, item.optionText, qType);
+            } else if (rowState === 'wrong' && item.isChecked) {
+                uniquePush(rowWrongs, item.optionText, qType);
             }
         }
 
-        // 2. Текстові та числові поля (shortanswer, numerical)
-        if (!answers.length && qType !== 'gapselect' && qType !== 'match' && qType !== 'ddwtos') {
-            const $textInput = $block.find('.answer input[type="text"], .answer input[type="number"]').first();
-            const textVal = clean($textInput.val());
-            if (textVal) selectedAnswers.push(textVal);
+        if (textInputVal) selectedAnswers.push(textInputVal);
+
+        for (const slot of gapSlots) {
+            if (!slot.chosenText) continue;
+            const slotAnswer = `[${slot.slotNum}] ${slot.chosenText}`;
+            selectedAnswers.push(slotAnswer);
+
+            const controlEl = slot.selectEl.closest('span.control') || slot.selectEl;
+            const slotState = extractCorrectnessFromElement(controlEl);
+            if (slotState === 'correct') uniquePush(rowCorrects, slotAnswer, qType);
+            else if (slotState === 'wrong') uniquePush(rowWrongs, slotAnswer, qType);
         }
 
-        // 3. gapselect (випадаючі списки в тексті)
-        if (qType === 'gapselect') {
-            $block.find('.qtext select').each((idx, selEl) => {
-                const $sel = $(selEl);
-                const slotNum = idx + 1;
-                const slotOpts = [];
+        for (const row of matchRows) {
+            if (!row.chosenText) continue;
+            const pairStr = `${row.rowLabel} -> ${row.chosenText}`;
+            selectedAnswers.push(pairStr);
 
-                $sel.find('option').each((_, optEl) => {
-                    const val = $(optEl).attr('value');
-                    const txt = clean($(optEl).text());
-                    if (val && val !== '0' && txt) {
-                        slotOpts.push(txt);
-                        answers.push(`[${slotNum}] ${txt}`);
-                    }
-                });
-
-                gapSlots.push({ slotNum, options: slotOpts });
-
-                const chosenVal = $sel.val();
-                const chosenText = clean($sel.find('option:selected').text());
-                if (chosenText && chosenVal && chosenVal !== '0') {
-                    const slotAnswer = `[${slotNum}] ${chosenText}`;
-                    selectedAnswers.push(slotAnswer);
-
-                    const controlEl = selEl.closest('span.control') || selEl;
-                    const slotState = extractCorrectnessFromElement(controlEl);
-                    if (slotState === 'correct') {
-                        uniquePush(rowCorrects, slotAnswer, qType);
-                    } else if (slotState === 'wrong') {
-                        uniquePush(rowWrongs, slotAnswer, qType);
-                    }
-                }
-            });
+            const state =
+                extractCorrectnessFromElement(row.trEl.querySelector('td.control')) ||
+                extractCorrectnessFromElement(row.trEl);
+            if (state === 'correct') uniquePush(rowCorrects, pairStr, qType);
+            else if (state === 'wrong') uniquePush(rowWrongs, pairStr, qType);
         }
 
-        // 4. match (відповідності)
-        if (qType === 'match') {
-            $block.find('.answer tr').each((_, trEl) => {
-                const $tr = $(trEl);
-                const $sel = $tr.find('select').first();
-                if (!$sel.length) return;
+        for (const slot of ddSlots) {
+            if (!slot.placedText) continue;
+            const slotAnswer = `[${slot.slotNum}] ${slot.placedText}`;
+            selectedAnswers.push(slotAnswer);
 
-                const rowLabel = extractMatchRowLabel($tr.find('td.text').first());
-                if (!rowLabel) return;
-
-                const opts = [];
-                $sel.find('option').each((_, optEl) => {
-                    const val = $(optEl).attr('value');
-                    const txt = clean($(optEl).text());
-                    if (val && val !== '0' && txt) {
-                        opts.push(txt);
-                    }
-                });
-
-                answers.push(rowLabel);
-                matchRows.push({ rowLabel, options: opts });
-
-                const chosenVal = $sel.val();
-                const chosenText = clean($sel.find('option:selected').text());
-                if (chosenText && chosenVal && chosenVal !== '0') {
-                    const pairStr = `${rowLabel} -> ${chosenText}`;
-                    selectedAnswers.push(pairStr);
-
-                    const state =
-                        extractCorrectnessFromElement($tr.find('td.control')[0]) ||
-                        extractCorrectnessFromElement(trEl);
-
-                    if (state === 'correct') {
-                        uniquePush(rowCorrects, pairStr, qType);
-                    } else if (state === 'wrong') {
-                        uniquePush(rowWrongs, pairStr, qType);
-                    }
-                }
-            });
+            const state =
+                extractCorrectnessFromElement(slot.inplaceEl) ||
+                extractCorrectnessFromElement(slot.dropEl);
+            if (state === 'correct') uniquePush(rowCorrects, slotAnswer, qType);
+            else if (state === 'wrong') uniquePush(rowWrongs, slotAnswer, qType);
         }
 
-        // 5. ddwtos (перетягування в текст)
-        if (qType === 'ddwtos') {
-            const seenChoices = new Set();
-            $block.find('.answercontainer .draghome').each((_, chipEl) => {
-                const txt = extractCleanText(chipEl);
-                if (txt && !seenChoices.has(normalizeForCompare(txt))) {
-                    seenChoices.add(normalizeForCompare(txt));
-                    dragChoices.push(txt);
-                    answers.push(txt);
-                }
-            });
-
-            const dropNodes = $block.find('.qtext span.drop').filter(
-                (_, el) => !el.classList.contains('draghome') && !el.closest('.answercontainer')
-            );
-            ddSlotCount = dropNodes.length;
-
-            dropNodes.each((idx, dropEl) => {
-                const slotNum = idx + 1;
-                const placeMatch = (dropEl.className || '').match(/\bplace(\d+)\b/);
-                const inplaceEl = placeMatch
-                    ? $block.find(`.qtext .placed.inplace${placeMatch[1]}`).first()[0]
-                    : null;
-
-                const placedText = inplaceEl ? extractCleanText(inplaceEl) : '';
-                if (placedText) {
-                    const slotAnswer = `[${slotNum}] ${placedText}`;
-                    selectedAnswers.push(slotAnswer);
-
-                    const state =
-                        extractCorrectnessFromElement(inplaceEl) ||
-                        extractCorrectnessFromElement(dropEl);
-
-                    if (state === 'correct') {
-                        uniquePush(rowCorrects, slotAnswer, qType);
-                    } else if (state === 'wrong') {
-                        uniquePush(rowWrongs, slotAnswer, qType);
-                    }
-                }
-            });
-        }
-
-        const { isCorrect, isWrong, isPartial } = determineQuestionState($block);
-
+        const { isCorrect, isWrong, isPartial } = determineQuestionState(blockEl);
         const correctAnswers = [];
         const wrongAnswers = [];
 
         for (const rc of rowCorrects) uniquePush(correctAnswers, rc, qType);
         for (const rw of rowWrongs) uniquePush(wrongAnswers, rw, qType);
 
+        const ddSlotCount = ddSlots.length;
         const canInferAllWrong =
             isSingleChoice ||
             qType === 'shortanswer' ||
@@ -499,18 +488,14 @@ export function universalMoodleParser() {
             ));
 
         if (isCorrect && selectedAnswers.length) {
-            for (const sa of selectedAnswers) {
-                uniquePush(correctAnswers, sa, qType);
-            }
+            for (const sa of selectedAnswers) uniquePush(correctAnswers, sa, qType);
         } else if (isWrong && canInferAllWrong && selectedAnswers.length && !rowCorrects.length) {
-            for (const sa of selectedAnswers) {
-                uniquePush(wrongAnswers, sa, qType);
-            }
+            for (const sa of selectedAnswers) uniquePush(wrongAnswers, sa, qType);
         }
 
-        const $rightEl = $block.find('.rightanswer').first();
+        const rightEl = blockEl.querySelector('.rightanswer');
         const shouldParseRightBlock =
-            $rightEl.length > 0 && (
+            Boolean(rightEl) && (
                 !correctAnswers.length ||
                 isPartial ||
                 (qType === 'gapselect' && correctAnswers.length < gapSlots.length) ||
@@ -519,7 +504,7 @@ export function universalMoodleParser() {
             );
 
         if (shouldParseRightBlock) {
-            const parsedRight = parseRightAnswerBlock($rightEl, {
+            const parsedRight = parseRightAnswerBlock(rightEl, {
                 qType,
                 answers,
                 questionText,
@@ -529,22 +514,17 @@ export function universalMoodleParser() {
                 ddSlotCount,
                 isSingleChoice
             });
-
             for (const ans of parsedRight) {
                 uniquePush(correctAnswers, ans, qType);
             }
         }
 
-        // Гарантуємо відсутність конфлікту між correct_answers і wrong_answers
         const finalWrongs = wrongAnswers.filter(
             (w) => !correctAnswers.some((c) => answersMatch(c, w, { qType }))
         );
 
-        const fingerprint = buildQuestionFingerprint(questionText, qMedia, answers);
-        const primaryKey = qid ? `qid:${qid}` : `fp:${fingerprint}`;
-
         results.push({
-            key: primaryKey,
+            key: qid ? `qid:${qid}` : `fp:${fingerprint}`,
             qid,
             fingerprint,
             type: qType,
@@ -555,7 +535,152 @@ export function universalMoodleParser() {
             wrong_answers: finalWrongs,
             user_selected: selectedAnswers
         });
-    });
+    }
 
     return results;
+}
+
+export function extractCourseContext() {
+    const path = window.location.pathname;
+    let courseId = null;
+    let courseName = '';
+
+    if (path.includes('/course/view.php')) {
+        courseId = new URLSearchParams(window.location.search).get('id');
+        const h1 = document.querySelector('#page-header .page-header-headings h1, #page-header h1');
+        courseName = clean(h1?.textContent || '');
+    }
+
+    if (!courseId) {
+        const bodyMatch = document.body.className.match(/\bcourse-(\d+)\b/);
+        if (bodyMatch && bodyMatch[1] !== '1') {
+            courseId = bodyMatch[1];
+        }
+    }
+
+    const courseCrumb = document.querySelector('.breadcrumb a[href*="/course/view.php"]');
+    if (courseCrumb) {
+        if (!courseId) {
+            try {
+                courseId = new URL(courseCrumb.getAttribute('href'), window.location.origin).searchParams.get('id');
+            } catch {}
+        }
+        if (!courseName) {
+            courseName = clean(courseCrumb.getAttribute('title') || courseCrumb.textContent);
+        }
+    }
+
+    if (!courseName && path.includes('/course/view.php')) {
+        courseName = clean(document.title.replace(/^Курс:\s*/i, '').split('|')[0]);
+    }
+
+    return {
+        courseId: courseId ? String(courseId) : null,
+        courseName: courseName || null
+    };
+}
+
+export function extractCurrentQuizName(courseName = null) {
+    const path = window.location.pathname;
+
+    const quizCrumb = document.querySelector('.breadcrumb a[href*="/mod/quiz/view.php"]');
+    if (quizCrumb) {
+        const crumbName = clean(quizCrumb.getAttribute('title') || quizCrumb.textContent);
+        if (crumbName && crumbName !== courseName) return crumbName;
+    }
+
+    if (path.includes('/mod/quiz/view.php')) {
+        const crumbs = document.querySelectorAll('.breadcrumb li.breadcrumb-item');
+        const lastCrumb = crumbs[crumbs.length - 1];
+        if (lastCrumb) {
+            const clone = lastCrumb.cloneNode(true);
+            clone.querySelectorAll('.accesshide').forEach((el) => el.remove());
+            const lastCrumbText = clean(clone.textContent);
+            if (lastCrumbText && lastCrumbText !== courseName) {
+                return lastCrumbText;
+            }
+        }
+
+        const h1 = document.querySelector('#page-header .page-header-headings h1, #page-header h1');
+        const pageHeading = clean(h1?.textContent || '');
+        if (pageHeading && pageHeading !== courseName) {
+            return pageHeading;
+        }
+    }
+
+    return null;
+}
+
+export function extractCourseActivities() {
+    const activities = [];
+    const seen = new Set();
+
+    for (const liEl of document.querySelectorAll('ul[data-for="cmlist"] li.activity.modtype_quiz, li.activity.quiz')) {
+        const testId = extractActivityTestId(liEl);
+        if (!testId || seen.has(testId)) continue;
+        seen.add(testId);
+
+        const instanceNameEl = liEl.querySelector('.activityname .instancename');
+        const activityNameEl = liEl.querySelector('.activityname');
+        let testName = null;
+
+        if (instanceNameEl) {
+            const clone = instanceNameEl.cloneNode(true);
+            clone.querySelectorAll('.accesshide, .moodle-helper-test-badge, .moodle-helper-personal-badge')
+                .forEach((el) => el.remove());
+            testName = clean(clone.textContent) || null;
+        }
+
+        activities.push({
+            testId,
+            testName,
+            liEl,
+            instanceNameEl,
+            activityNameEl,
+            cardEl: liEl.querySelector('.activity-item[data-region="activity-card"]')
+        });
+    }
+
+    return activities;
+}
+
+export function extractPageTestOutcome() {
+    const path = window.location.pathname;
+    const testId = extractTestId();
+    if (!testId) return null;
+
+    if (path.includes('/mod/quiz/review.php')) {
+        let foundScore = null;
+        for (const tr of document.querySelectorAll('table.quizreviewsummary tr')) {
+            const label = clean(tr.querySelector('th')?.textContent || '').toLowerCase();
+            if (label.includes('оцінка') || label.includes('бали') || label.includes('grade') || label.includes('mark')) {
+                const parsed = parseScorePair(tr.querySelector('td')?.textContent || '');
+                if (parsed) {
+                    foundScore = parsed;
+                    break;
+                }
+            }
+        }
+        return { testId, isCompleted: true, scoreObj: foundScore };
+    }
+
+    if (path.includes('/mod/quiz/view.php')) {
+        let bestScore = parseScorePair(document.querySelector('#feedback')?.textContent || '');
+
+        const rows = document.querySelectorAll('table.quizattemptsummary tbody tr');
+        if (!bestScore) {
+            for (const tr of rows) {
+                const parsed = parseScorePair(tr.textContent || '');
+                if (parsed && (!bestScore || parsed.earned > bestScore.earned)) {
+                    bestScore = parsed;
+                }
+            }
+        }
+
+        if (bestScore || rows.length > 0) {
+            return { testId, isCompleted: true, scoreObj: bestScore };
+        }
+    }
+
+    return null;
 }
