@@ -157,11 +157,6 @@ export function lookupQuestion(db, qid, fingerprint, fallbackCtx = null, index =
     return null;
 }
 
-export async function findQuestionEntry(qid, fingerprint, fallbackCtx = null) {
-    const db = await getDatabase();
-    return lookupQuestion(db, qid, fingerprint, fallbackCtx);
-}
-
 function mergeItemsIntoMap(db, items) {
     const list = Array.isArray(items) ? items : [items];
     let addedCount = 0;

@@ -1,3 +1,13 @@
+export const KNOWN_TYPES = [
+    'multichoice',
+    'truefalse',
+    'shortanswer',
+    'numerical',
+    'match',
+    'gapselect',
+    'ddwtos'
+];
+
 const TRUE_TOKENS = new Set([
     'правильно',
     'вірно',
@@ -49,12 +59,6 @@ const MATHJAX_VISUAL_SELECTORS = [
 
 const RIGHT_ANSWER_PREFIX_RE = /^(?:правильна\s+відповідь|правильні\s+відповіді|правильною\s+відповіддю\s+є|правильними\s+відповідями\s+є|the\s+correct\s+answer\s+is|the\s+correct\s+answers\s+are|правильный\s+ответ|правильные\s+ответы)\s*:?\s*/i;
 
-function toDomElement(input) {
-    if (!input) return null;
-    if (typeof input === 'object' && input.jquery) return input[0] || null;
-    return input.nodeType === 1 ? input : null;
-}
-
 function stripOuterQuotes(str) {
     return str
         .replace(/^['"«»„“”]+|['"«»„“”]+$/g, '')
@@ -84,6 +88,31 @@ export const stripTrailingPeriod = (str) => {
 export const stripRightAnswerPrefix = (str) =>
     clean(str).replace(RIGHT_ANSWER_PREFIX_RE, '').trim();
 
+export function escapeHtml(str) {
+    return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+}
+
+export function formatScore(num) {
+    if (num === null || num === undefined || Number.isNaN(num)) return '';
+    return Number.isInteger(num) ? String(num) : num.toFixed(2).replace(/\.?0+$/, '');
+}
+
+export function parseScorePair(text) {
+    const cleaned = clean(text);
+    const match = cleaned.match(/([\d,.]+)\s*(?:з|із|из|\/|out of|of)\s*([\d,.]+)/i);
+    if (!match) return null;
+
+    const earned = parseFloat(match[1].replace(',', '.'));
+    const max = parseFloat(match[2].replace(',', '.'));
+    if (Number.isNaN(earned) || Number.isNaN(max) || max <= 0) return null;
+
+    return { earned, max };
+}
+
 export const makeHash = (str) => {
     let hash = 5381;
     for (let i = 0; i < str.length; i++) {
@@ -102,13 +131,12 @@ export function buildQuestionFingerprint(questionText, media = [], answers = [])
 }
 
 export function detectTrueFalseCanonical(text, inputEl = null) {
-    const el = toDomElement(inputEl);
-    if (el) {
-        const id = (el.id || '').toLowerCase();
+    if (inputEl?.nodeType === 1) {
+        const id = (inputEl.id || '').toLowerCase();
         if (/answertrue$/.test(id)) return 'true';
         if (/answerfalse$/.test(id)) return 'false';
 
-        const val = el.getAttribute('value');
+        const val = inputEl.getAttribute('value');
         if (val === '1') return 'true';
         if (val === '0') return 'false';
     }
@@ -116,9 +144,7 @@ export function detectTrueFalseCanonical(text, inputEl = null) {
     let normalized = normalizeForCompare(text);
     if (!normalized) return null;
 
-    normalized = stripOuterQuotes(normalized);
-    normalized = stripTrailingPeriod(normalized);
-    normalized = stripOuterQuotes(normalized);
+    normalized = stripOuterQuotes(stripTrailingPeriod(stripOuterQuotes(normalized)));
 
     if (TRUE_TOKENS.has(normalized)) return 'true';
     if (FALSE_TOKENS.has(normalized)) return 'false';
@@ -156,18 +182,13 @@ export function findMatchingOption(candidate, options, { qType = null } = {}) {
     const cClean = clean(candidate);
     if (!cClean) return null;
 
-    // 1. Точний збіг після clean()
     const exact = options.find((opt) => clean(opt) === cClean);
     if (exact) return exact;
 
-    // 2. Регістронезалежний / дефісо-нормалізований збіг
     const cNorm = normalizeForCompare(cClean);
-    const normMatches = options.filter((opt) => normalizeForCompare(opt) === cNorm);
-    if (normMatches.length > 0) {
-        return normMatches[0];
-    }
+    const normMatch = options.find((opt) => normalizeForCompare(opt) === cNorm);
+    if (normMatch) return normMatch;
 
-    // 3. Канонічний збіг для true/false (Правильно / Вірно / True / 'Правильно.')
     if (qType === 'truefalse') {
         const cTf = detectTrueFalseCanonical(cClean);
         if (cTf) {
@@ -176,7 +197,6 @@ export function findMatchingOption(candidate, options, { qType = null } = {}) {
         }
     }
 
-    // 4. Збіг без однієї крапки в кінці (лише якщо це не викликає колізії між варіантами)
     const cNoDot = normalizeForCompare(stripTrailingPeriod(cClean));
     if (cNoDot) {
         const dotMatches = options.filter(
@@ -219,13 +239,11 @@ export function extractMatchingAnswersFromText(rawText, options, { qType = null 
     const cleaned = clean(rawText);
     if (!cleaned || !Array.isArray(options) || !options.length) return [];
 
-    // 1. Повний збіг з одним варіантом
     const direct = findMatchingOption(cleaned, options, { qType });
     if (direct) return [direct];
 
     if (qType === 'truefalse') return [];
 
-    // 2. Жадібний пошук від найдовших варіантів (безпечно для варіантів із комами та крапкою в кінці)
     const uniqueByNorm = new Map();
     for (const opt of options) {
         const norm = normalizeForCompare(opt);
@@ -242,10 +260,7 @@ export function extractMatchingAnswersFromText(rawText, options, { qType = null 
         const idx = findOptionSpanInText(remaining, normOpt);
         if (idx !== -1) {
             matchedNorms.add(normOpt);
-            remaining =
-                remaining.slice(0, idx) +
-                ' | ' +
-                remaining.slice(idx + normOpt.length);
+            remaining = remaining.slice(0, idx) + ' | ' + remaining.slice(idx + normOpt.length);
         }
     }
 
@@ -282,24 +297,16 @@ export function matchPairToRow(pairStr, rowLabels) {
         const restRaw = cleaned.slice(rowLabel.length);
         const arrowMatch = restRaw.match(/^\s*(?:→|->)\s*(.+)$/);
         if (arrowMatch) {
-            return {
-                rowLabel,
-                answerText: clean(arrowMatch[1])
-            };
+            return { rowLabel, answerText: clean(arrowMatch[1]) };
         }
 
-        // Запасний варіант, якщо рядок мав нормалізований дефіс/пробіли різної довжини
         const normRest = normPair.slice(normRow.length);
-        const normArrowMatch = normRest.match(/^\s*(?:→|->)\s*(.+)$/);
-        if (normArrowMatch) {
+        if (/^\s*(?:→|->)\s*(.+)$/.test(normRest)) {
             const origArrowIdx = cleaned.search(/\s*(?:→|->)\s*/);
             if (origArrowIdx !== -1) {
                 const origMatch = cleaned.slice(origArrowIdx).match(/^\s*(?:→|->)\s*(.+)$/);
                 if (origMatch) {
-                    return {
-                        rowLabel,
-                        answerText: clean(origMatch[1])
-                    };
+                    return { rowLabel, answerText: clean(origMatch[1]) };
                 }
             }
         }
@@ -307,13 +314,9 @@ export function matchPairToRow(pairStr, rowLabels) {
 
     const fallbackMatch = cleaned.match(/^(.+?)\s*(?:→|->)\s*(.+)$/);
     if (fallbackMatch) {
-        const rawRow = clean(fallbackMatch[1]);
-        const matchedRow = findMatchingOption(rawRow, rowLabels);
+        const matchedRow = findMatchingOption(clean(fallbackMatch[1]), rowLabels);
         if (matchedRow) {
-            return {
-                rowLabel: matchedRow,
-                answerText: clean(fallbackMatch[2])
-            };
+            return { rowLabel: matchedRow, answerText: clean(fallbackMatch[2]) };
         }
     }
 
@@ -346,14 +349,11 @@ export function isDecorativeMediaElement(el) {
     return false;
 }
 
-export function extractMediaSignatures($container) {
-    const root = toDomElement($container);
-    if (!root) return [];
+export function extractMediaSignatures(root) {
+    if (!root || root.nodeType !== 1) return [];
 
-    const nodes = root.querySelectorAll('img, audio, video, source');
     const signatures = [];
-
-    for (const el of nodes) {
+    for (const el of root.querySelectorAll('img, audio, video, source')) {
         if (isDecorativeMediaElement(el)) continue;
 
         const src = (el.getAttribute('src') || el.getAttribute('data-src') || '').split('?')[0];
@@ -372,9 +372,8 @@ export function extractMediaSignatures($container) {
     return signatures;
 }
 
-export function extractCleanText($el, { stripPrefix = false } = {}) {
-    const root = toDomElement($el);
-    if (!root) return '';
+export function extractCleanText(root, { stripPrefix = false } = {}) {
+    if (!root || root.nodeType !== 1) return '';
 
     const clone = root.cloneNode(true);
     clone.querySelectorAll(NOISE_TEXT_SELECTORS).forEach((node) => node.remove());
@@ -387,9 +386,9 @@ export function extractCleanText($el, { stripPrefix = false } = {}) {
     return stripPrefix ? stripOptionPrefix(text) : text;
 }
 
-export function extractMatchRowLabel($cell) {
-    const text = extractCleanText($cell);
-    const media = extractMediaSignatures($cell);
+export function extractMatchRowLabel(cellEl) {
+    const text = extractCleanText(cellEl);
+    const media = extractMediaSignatures(cellEl);
     return [text, ...media.map((m) => `[img:${m}]`)].filter(Boolean).join(' ');
 }
 
@@ -406,8 +405,7 @@ function getDdwtosSlotNodes(container) {
     });
 }
 
-export function extractQuestionTextAndMedia($block, qType = 'unknown') {
-    const blockEl = toDomElement($block);
+export function extractQuestionTextAndMedia(blockEl, qType = 'unknown') {
     const qtextEl = blockEl?.querySelector('.qtext');
     if (!qtextEl) return { questionText: '', qMedia: [] };
 
@@ -429,34 +427,31 @@ export function extractQuestionTextAndMedia($block, qType = 'unknown') {
         clone.querySelectorAll('.answercontainer, .draghome.placed, span.placed').forEach((el) => {
             if (!el.classList.contains('drop')) el.remove();
         });
-        const slots = getDdwtosSlotNodes(clone);
-        slots.forEach((el, idx) => {
+        getDdwtosSlotNodes(clone).forEach((el, idx) => {
             el.replaceWith(document.createTextNode(` [${idx + 1}] `));
         });
     }
 
-    const questionText = extractCleanText(clone);
-    return { questionText, qMedia };
+    return { questionText: extractCleanText(clone), qMedia };
 }
 
 export function extractOptionData(rowEl) {
-    const el = toDomElement(rowEl);
-    if (!el) return null;
+    if (!rowEl || rowEl.nodeType !== 1) return null;
 
-    const inputEl = el.querySelector('input[type="radio"], input[type="checkbox"]');
+    const inputEl = rowEl.querySelector('input[type="radio"], input[type="checkbox"]');
     if (!inputEl) return null;
 
     const textEl =
-        el.querySelector('.flex-fill') ||
-        el.querySelector('label') ||
-        el;
+        rowEl.querySelector('.flex-fill') ||
+        rowEl.querySelector('label') ||
+        rowEl;
 
-    const hasAnswerNumber = Boolean(el.querySelector('.answernumber'));
+    const hasAnswerNumber = Boolean(rowEl.querySelector('.answernumber'));
     const rawText = extractCleanText(textEl, { stripPrefix: !hasAnswerNumber });
 
     let ansMedia = extractMediaSignatures(textEl);
-    if (!ansMedia.length && textEl !== el) {
-        const rowClone = el.cloneNode(true);
+    if (!ansMedia.length && textEl !== rowEl) {
+        const rowClone = rowEl.cloneNode(true);
         rowClone
             .querySelectorAll('.specificfeedback, .questionflag, .moodle-helper-badge, .moodle-helper-text-hint, .answernumber')
             .forEach((node) => node.remove());
@@ -477,9 +472,8 @@ export function extractOptionData(rowEl) {
     };
 }
 
-export function extractCorrectnessFromElement(targetEl) {
-    const el = toDomElement(targetEl);
-    if (!el) return null;
+export function extractCorrectnessFromElement(el) {
+    if (!el || el.nodeType !== 1) return null;
 
     if (el.classList.contains('partiallycorrect')) return 'partial';
     if (el.classList.contains('incorrect')) return 'wrong';
@@ -489,7 +483,6 @@ export function extractCorrectnessFromElement(targetEl) {
         el.querySelectorAll('img.questioncorrectnessicon, img.icon, i.icon, i[class*="fa-"]')
     );
 
-    // Для gapselect іконка інколи лежить одразу після span.control
     if (!iconNodes.length && el.nextElementSibling) {
         const sib = el.nextElementSibling;
         if (sib.matches?.('img.questioncorrectnessicon, img.icon, i.icon, i[class*="fa-"]')) {
@@ -507,10 +500,7 @@ export function extractCorrectnessFromElement(targetEl) {
             ''
         ).toLowerCase();
 
-        if (
-            src.includes('grade_partiallycorrect') ||
-            /\bpartiallycorrect\b/.test(cls)
-        ) {
+        if (src.includes('grade_partiallycorrect') || /\bpartiallycorrect\b/.test(cls)) {
             return 'partial';
         }
         if (
@@ -530,6 +520,15 @@ export function extractCorrectnessFromElement(targetEl) {
     }
 
     return null;
+}
+
+export function extractActivityTestId(liEl) {
+    if (!liEl) return '';
+    return String(
+        liEl.getAttribute('data-id') ||
+        (liEl.id || '').replace('module-', '') ||
+        ''
+    ).trim();
 }
 
 export function extractTestId() {
@@ -555,12 +554,10 @@ export function extractTestId() {
     return null;
 }
 
-export const extractQuestionId = ($block) => {
-    const blockEl = toDomElement($block);
-    if (!blockEl) return null;
+export const extractQuestionId = (blockEl) => {
+    if (!blockEl || blockEl.nodeType !== 1) return null;
 
-    const flagInput = blockEl.querySelector('.questionflagpostdata');
-    const flagData = flagInput?.value || '';
+    const flagData = blockEl.querySelector('.questionflagpostdata')?.value || '';
     const flagMatch = flagData.match(/qid=(\d+)/);
     if (flagMatch) return flagMatch[1];
 
@@ -574,8 +571,7 @@ export const extractQuestionId = ($block) => {
         if (idMatch) return idMatch[1];
     }
 
-    const mediaNodes = blockEl.querySelectorAll('.qtext img, .qtext source');
-    for (const node of mediaNodes) {
+    for (const node of blockEl.querySelectorAll('.qtext img, .qtext source')) {
         const urlMatch = (node.getAttribute('src') || '').match(
             /\/questiontext\/\d+\/\d+\/(\d+)\//
         );
@@ -598,8 +594,7 @@ export function extractMoodleIdentity() {
         const profileLink = document.querySelector('a[href*="/user/profile.php?id="], a[href*="/user/view.php?id="]');
         if (profileLink) {
             try {
-                const url = new URL(profileLink.href, siteUrl);
-                const id = url.searchParams.get('id');
+                const id = new URL(profileLink.href, siteUrl).searchParams.get('id');
                 if (id) userId = String(id);
             } catch {}
         }

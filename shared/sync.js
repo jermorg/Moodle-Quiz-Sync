@@ -12,15 +12,41 @@ export function buildProfileKey(siteUrl, userId) {
     return `${siteUrl}:${userId}`;
 }
 
-function buildHeaders(token, withJson = false) {
+async function apiRequest(path, { serverUrl, token, method = 'GET', body = null, errorPrefix = 'Помилка запиту' }) {
+    const cleanUrl = serverUrl.trim().replace(/\/+$/, '');
     const headers = {
         'Authorization': `Bearer ${token.trim()}`,
         'ngrok-skip-browser-warning': '1'
     };
-    if (withJson) {
+    const options = { method, headers };
+
+    if (body !== null) {
         headers['Content-Type'] = 'application/json';
+        options.body = JSON.stringify(body);
     }
-    return headers;
+
+    const res = await fetch(`${cleanUrl}${path}`, options);
+    if (!res.ok) {
+        if (res.status === 403 && path === '/api/ping') {
+            throw new Error('Невірний секретний токен (403)');
+        }
+        throw new Error(`${errorPrefix}: ${res.status}`);
+    }
+
+    return res.json();
+}
+
+async function saveMetaToStorage(data) {
+    const storageUpdate = {};
+    if (data?.tests && typeof data.tests === 'object') {
+        storageUpdate[TESTS_STORAGE_KEY] = data.tests;
+    }
+    if (data?.courses && typeof data.courses === 'object') {
+        storageUpdate[COURSES_STORAGE_KEY] = data.courses;
+    }
+    if (Object.keys(storageUpdate).length) {
+        await chrome.storage.local.set(storageUpdate);
+    }
 }
 
 export async function setActiveMoodleProfile(identity) {
@@ -68,9 +94,8 @@ export async function getSyncConfig() {
 }
 
 export async function saveSyncConfig(serverUrl, token) {
-    const cleanUrl = serverUrl.trim().replace(/\/+$/, '');
     const config = {
-        serverUrl: cleanUrl,
+        serverUrl: serverUrl.trim().replace(/\/+$/, ''),
         token: token.trim(),
         lastSync: 0
     };
@@ -112,16 +137,12 @@ export async function clearDataCache() {
     } catch {}
 }
 
-export async function testServerConnection(serverUrl, token) {
-    const cleanUrl = serverUrl.trim().replace(/\/+$/, '');
-    const res = await fetch(`${cleanUrl}/api/ping`, {
-        headers: buildHeaders(token)
+export function testServerConnection(serverUrl, token) {
+    return apiRequest('/api/ping', {
+        serverUrl,
+        token,
+        errorPrefix: 'Сервер повернув помилку'
     });
-
-    if (res.status === 403) throw new Error('Невірний секретний токен (403)');
-    if (!res.ok) throw new Error(`Сервер повернув помилку ${res.status}`);
-
-    return await res.json();
 }
 
 export async function pullFromServer(forceFull = false) {
@@ -129,12 +150,11 @@ export async function pullFromServer(forceFull = false) {
     if (!config?.serverUrl || !config?.token) return null;
 
     const since = forceFull ? 0 : (config.lastSync || 0);
-    const res = await fetch(`${config.serverUrl}/api/db?since=${since}`, {
-        headers: buildHeaders(config.token)
+    const { serverTime, items, tests, courses } = await apiRequest(`/api/db?since=${since}`, {
+        serverUrl: config.serverUrl,
+        token: config.token,
+        errorPrefix: 'Помилка завантаження'
     });
-
-    if (!res.ok) throw new Error(`Помилка завантаження: ${res.status}`);
-    const { serverTime, items, tests, courses } = await res.json();
 
     const latestConfig = await getSyncConfig();
     if (
@@ -152,13 +172,11 @@ export async function pullFromServer(forceFull = false) {
         await addQuestionsToDatabase(safeItems);
     }
 
-    const storageUpdate = {
+    await chrome.storage.local.set({
         [SYNC_CONFIG_KEY]: { ...latestConfig, lastSync: serverTime },
         [TESTS_STORAGE_KEY]: (tests && typeof tests === 'object') ? tests : {},
         [COURSES_STORAGE_KEY]: (courses && typeof courses === 'object') ? courses : {}
-    };
-
-    await chrome.storage.local.set(storageUpdate);
+    });
 
     return safeItems.length;
 }
@@ -171,20 +189,16 @@ export async function pullProfileFromServer(siteUrl, userId, { force = false } =
     const throttleKey = `mh_profile_sync_${profileKey}`;
     const lastRun = Number(sessionStorage.getItem(throttleKey) || 0);
     if (!force && Date.now() - lastRun < 30_000) {
-        return await getCachedPersonalTests(siteUrl, userId);
+        return getCachedPersonalTests(siteUrl, userId);
     }
 
-    const res = await fetch(`${config.serverUrl}/api/profile/sync`, {
+    const { completedTests } = await apiRequest('/api/profile/sync', {
+        serverUrl: config.serverUrl,
+        token: config.token,
         method: 'POST',
-        headers: buildHeaders(config.token, true),
-        body: JSON.stringify({
-            siteUrl,
-            userId: String(userId)
-        })
+        body: { siteUrl, userId: String(userId) },
+        errorPrefix: 'Помилка завантаження профілю'
     });
-
-    if (!res.ok) throw new Error(`Помилка завантаження профілю: ${res.status}`);
-    const { completedTests } = await res.json();
 
     await setCachedPersonalTests(siteUrl, userId, completedTests);
     sessionStorage.setItem(throttleKey, String(Date.now()));
@@ -227,15 +241,14 @@ export async function pushSingleTestResultToServer(siteUrl, userId, testId, scor
     if (prev) {
         const hasNewScore = scoreObj && scoreObj.earned !== null;
         const isBetter = hasNewScore && (prev.earned === null || scoreObj.earned > prev.earned);
-        if (!isBetter) {
-            return cached;
-        }
+        if (!isBetter) return cached;
     }
 
-    const res = await fetch(`${config.serverUrl}/api/profile/sync`, {
+    const { completedTests } = await apiRequest('/api/profile/sync', {
+        serverUrl: config.serverUrl,
+        token: config.token,
         method: 'POST',
-        headers: buildHeaders(config.token, true),
-        body: JSON.stringify({
+        body: {
             siteUrl,
             userId: String(userId),
             completedTests: {
@@ -245,11 +258,9 @@ export async function pushSingleTestResultToServer(siteUrl, userId, testId, scor
                     updatedAt: Date.now()
                 }
             }
-        })
+        },
+        errorPrefix: 'Помилка збереження результату тесту'
     });
-
-    if (!res.ok) throw new Error(`Помилка збереження результату тесту: ${res.status}`);
-    const { completedTests } = await res.json();
 
     await setCachedPersonalTests(siteUrl, userId, completedTests);
     sessionStorage.setItem(`mh_profile_sync_${profileKey}`, String(Date.now()));
@@ -276,31 +287,30 @@ export async function toggleManualTestStatus(siteUrl, userId, testId) {
     }
     await setCachedPersonalTests(siteUrl, userId, optimisticMap);
 
-    const payload = {
-        siteUrl,
-        userId: String(userId),
-        completedTests: willBeCompleted
-            ? { [id]: { earned: null, max: null, manual: true, updatedAt: Date.now() } }
-            : {},
-        removedTests: willBeCompleted ? [] : [id]
-    };
+    try {
+        const { completedTests } = await apiRequest('/api/profile/sync', {
+            serverUrl: config.serverUrl,
+            token: config.token,
+            method: 'POST',
+            body: {
+                siteUrl,
+                userId: String(userId),
+                completedTests: willBeCompleted
+                    ? { [id]: { earned: null, max: null, manual: true, updatedAt: Date.now() } }
+                    : {},
+                removedTests: willBeCompleted ? [] : [id]
+            },
+            errorPrefix: 'Помилка синхронізації статусу'
+        });
 
-    const res = await fetch(`${config.serverUrl}/api/profile/sync`, {
-        method: 'POST',
-        headers: buildHeaders(config.token, true),
-        body: JSON.stringify(payload)
-    });
+        await setCachedPersonalTests(siteUrl, userId, completedTests);
+        sessionStorage.setItem(`mh_profile_sync_${profileKey}`, String(Date.now()));
 
-    if (!res.ok) {
+        return willBeCompleted;
+    } catch (err) {
         await setCachedPersonalTests(siteUrl, userId, cached);
-        throw new Error(`Помилка синхронізації статусу: ${res.status}`);
+        throw err;
     }
-
-    const { completedTests } = await res.json();
-    await setCachedPersonalTests(siteUrl, userId, completedTests);
-    sessionStorage.setItem(`mh_profile_sync_${profileKey}`, String(Date.now()));
-
-    return willBeCompleted;
 }
 
 export async function pushMetaToServer({ courseId, courseName, tests }) {
@@ -308,26 +318,15 @@ export async function pushMetaToServer({ courseId, courseName, tests }) {
     if (!config?.serverUrl || !config?.token) return null;
     if (!courseId && (!Array.isArray(tests) || !tests.length)) return null;
 
-    const res = await fetch(`${config.serverUrl}/api/meta`, {
+    const data = await apiRequest('/api/meta', {
+        serverUrl: config.serverUrl,
+        token: config.token,
         method: 'POST',
-        headers: buildHeaders(config.token, true),
-        body: JSON.stringify({ courseId, courseName, tests })
+        body: { courseId, courseName, tests },
+        errorPrefix: 'Помилка синхронізації метаданих'
     });
 
-    if (!res.ok) throw new Error(`Помилка синхронізації метаданих: ${res.status}`);
-    const data = await res.json();
-
-    const storageUpdate = {};
-    if (data.tests && typeof data.tests === 'object') {
-        storageUpdate[TESTS_STORAGE_KEY] = data.tests;
-    }
-    if (data.courses && typeof data.courses === 'object') {
-        storageUpdate[COURSES_STORAGE_KEY] = data.courses;
-    }
-    if (Object.keys(storageUpdate).length) {
-        await chrome.storage.local.set(storageUpdate);
-    }
-
+    await saveMetaToStorage(data);
     return data;
 }
 
@@ -337,13 +336,12 @@ export async function pushToServer(items, meta = {}) {
         return null;
     }
 
-    const testId = meta.testId || extractTestId();
-
-    const res = await fetch(`${config.serverUrl}/api/sync`, {
+    const data = await apiRequest('/api/sync', {
+        serverUrl: config.serverUrl,
+        token: config.token,
         method: 'POST',
-        headers: buildHeaders(config.token, true),
-        body: JSON.stringify({
-            testId,
+        body: {
+            testId: meta.testId || extractTestId(),
             testName: meta.testName || null,
             courseId: meta.courseId || null,
             courseName: meta.courseName || null,
@@ -351,22 +349,11 @@ export async function pushToServer(items, meta = {}) {
             userId: meta.userId ? String(meta.userId) : null,
             personalResult: meta.personalResult || null,
             items
-        })
+        },
+        errorPrefix: 'Помилка відправки'
     });
 
-    if (!res.ok) throw new Error(`Помилка відправки: ${res.status}`);
-    const data = await res.json();
-
-    const storageUpdate = {};
-    if (data.tests && typeof data.tests === 'object') {
-        storageUpdate[TESTS_STORAGE_KEY] = data.tests;
-    }
-    if (data.courses && typeof data.courses === 'object') {
-        storageUpdate[COURSES_STORAGE_KEY] = data.courses;
-    }
-    if (Object.keys(storageUpdate).length) {
-        await chrome.storage.local.set(storageUpdate);
-    }
+    await saveMetaToStorage(data);
 
     if (data.completedTests && meta.siteUrl && meta.userId) {
         await setCachedPersonalTests(meta.siteUrl, meta.userId, data.completedTests);
